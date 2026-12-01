@@ -19,7 +19,7 @@ use crate::yaml::{PatchResponseVerificationMode, PatchVerificationMode};
 // The existing single-tag transport requires authenticated whole-buffer decrypt.
 // Reject oversized objects before allocation; a chunked future format must have
 // independently authenticated ordering/context rather than bypass this bound.
-const MAX_CIPHERTEXT_BYTES: u64 = 128 * 1024 * 1024 + 16;
+pub(crate) const MAX_CIPHERTEXT_BYTES: u64 = 128 * 1024 * 1024 + 16;
 static PROVIDER: Mutex<Option<PatchDecryptionKeyProvider>> = Mutex::new(None);
 static PROVIDER_V2: Mutex<Option<PatchDecryptionKeyProviderV2>> = Mutex::new(None);
 pub(crate) fn provider_v2() -> Option<PatchDecryptionKeyProviderV2> {
@@ -326,16 +326,46 @@ pub(crate) fn validate_ciphertext(
         crate::config::current_arch(),
         client_id,
     )?;
-    let size = std::fs::metadata(path)?.len();
+    let (mut file, size) = open_ciphertext(path)?;
+    let mut ciphertext = (&mut file).take(size);
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 8192];
+    loop {
+        let read = ciphertext.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
     ensure!(
-        (16..=MAX_CIPHERTEXT_BYTES).contains(&size),
-        "Encrypted patch exceeds supported size bounds"
-    );
-    ensure!(
-        crate::cache::hash_file(path)? == metadata.encrypted_hash,
+        ciphertext.limit() == 0
+            && file.read(&mut [0; 1])? == 0
+            && hex::encode(hasher.finalize()) == metadata.encrypted_hash,
         "Encrypted patch hash mismatch"
     );
     Ok(size)
+}
+
+pub(crate) fn open_ciphertext(path: &Path) -> Result<(std::fs::File, u64)> {
+    ensure!(
+        std::fs::symlink_metadata(path)?.is_file(),
+        "Encrypted patch is not a regular file"
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    let size = metadata.len();
+    ensure!(
+        metadata.is_file() && (16..=MAX_CIPHERTEXT_BYTES).contains(&size),
+        "Encrypted patch exceeds supported size bounds or is not a regular file"
+    );
+    Ok((file, size))
 }
 
 fn allocate_plaintext(size: usize) -> Result<Plaintext> {
@@ -378,13 +408,8 @@ fn decrypt_with_context(
         .context("Missing encryption metadata")?;
     let (aad, nonce, transport_hash) =
         validate_context(metadata, patch, &config.app_id, platform, arch, client_id)?;
-    let size = std::fs::metadata(path)?.len();
-    ensure!(
-        (16..=MAX_CIPHERTEXT_BYTES).contains(&size),
-        "Encrypted patch exceeds supported size bounds"
-    );
+    let (mut file, size) = open_ciphertext(path)?;
     let mut bytes = allocate_plaintext(size as usize)?;
-    let mut file = std::fs::File::open(path)?;
     file.read_exact(bytes.0.get_mut())?;
     let mut extra = [0; 1];
     ensure!(
@@ -462,6 +487,19 @@ mod tests {
     use crate::network::NetworkHooks;
     use crate::{AppConfig, ExternalFileProvider, ReadSeek};
     use serial_test::serial;
+
+    #[cfg(unix)]
+    #[test]
+    fn ciphertext_open_refuses_a_fifo_without_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("transport");
+        let fifo = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let error = open_ciphertext(&path).unwrap_err();
+        assert!(error.to_string().contains("regular file"));
+    }
 
     #[derive(Clone, Debug)]
     struct BaseProvider;
@@ -590,6 +628,7 @@ mod tests {
                 size,
                 Cursor::new(bytes("base_binary_base64")),
                 &mut output,
+                crate::native_cache::inflate_limits(budget).unwrap(),
             );
             if budget == bytes("target_binary_base64").len() as u64 {
                 result.unwrap();
@@ -637,6 +676,7 @@ mod tests {
             bytes("transport_base64").len() as u64,
             Cursor::new(bytes("base_binary_base64")),
             &output,
+            crate::updater::InflateLimits::FILE,
         )
         .unwrap();
         let installed = std::fs::read(output).unwrap();

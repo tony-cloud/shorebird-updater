@@ -24,7 +24,10 @@ pub fn init_logging() {
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub fn init_logging() {
-    let _ = simple_logger::SimpleLogger::new().init();
+    // HTTP trace logs can contain artifact URLs that grant download access.
+    let _ = simple_logger::SimpleLogger::new()
+        .with_module_level("ureq", log::LevelFilter::Debug)
+        .init();
 }
 
 #[cfg(all(

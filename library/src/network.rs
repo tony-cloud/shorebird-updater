@@ -1,16 +1,26 @@
 // This file's job is to deal with the update_server and network side
 // of the updater library.
 
-use anyhow::bail;
+use anyhow::{bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::string::ToString;
+use std::time::{Duration, Instant};
+use ureq::http::{header, HeaderMap, StatusCode};
 
 use crate::config::{current_arch, current_platform, UpdateConfig};
 use crate::events::PatchEvent;
 use crate::file_errors::{FileOperation, IoResultExt};
+use crate::security::TransportRule;
+use crate::updater::UpdateError;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const MAX_ARTIFACT_REDIRECTS: usize = 5;
+pub(crate) const MAX_DIFF_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 
 pub fn patches_check_url(base_url: &str) -> String {
     format!("{base_url}/api/v1/patches/check")
@@ -30,7 +40,7 @@ pub type ReportEventFn = fn(&str, CreatePatchEventRequest) -> anyhow::Result<()>
 pub struct DownloadResult {
     /// Total bytes written to the file (including any previously downloaded bytes on resume).
     pub total_bytes: u64,
-    /// The Content-Length from the server response, if present.
+    /// Full artifact length declared by the server, if present.
     pub content_length: Option<u64>,
 }
 
@@ -39,8 +49,8 @@ pub struct DownloadResult {
 pub struct NetworkHooks {
     /// The function to call to send a patch check request.
     pub patch_check_request_fn: PatchCheckRequestFn,
-    /// The function to call to download a file.
-    pub download_to_path_fn: DownloadToPathFn,
+    /// Optional download override for tests.
+    pub download_to_path_fn: Option<DownloadToPathFn>,
     /// The function to call to report patch install success.
     pub report_event_fn: ReportEventFn,
 }
@@ -60,30 +70,44 @@ impl Default for NetworkHooks {
     fn default() -> Self {
         Self {
             patch_check_request_fn: patch_check_request_default,
-            download_to_path_fn: download_to_path_default,
+            download_to_path_fn: None,
             report_event_fn: report_event_default,
         }
     }
 }
 
-/// Applies the compiled transport rule to a request. Legacy requests are
-/// untouched. Hardened requests must use HTTPS on every hop, including
-/// redirects (an HTTPS-to-HTTP redirect fails); the development exception
-/// allows loopback HTTP but refuses redirects so they cannot leave loopback.
-fn with_transport_rule<B>(request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
-    with_transport_rule_for(crate::security::compiled().transport_rule(), request)
+fn bounded_agent(rule: TransportRule, deadline: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .https_only(rule == TransportRule::HttpsOnly)
+        .max_redirects(0)
+        .timeout_resolve(Some(CONNECT_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(deadline));
+    let config = if rule == TransportRule::Unrestricted {
+        config
+    } else {
+        config.proxy(None)
+    };
+    config.build().into()
 }
 
-fn with_transport_rule_for<B>(
-    rule: crate::security::TransportRule,
-    request: ureq::RequestBuilder<B>,
-) -> ureq::RequestBuilder<B> {
-    use crate::security::TransportRule;
-    match rule {
-        TransportRule::Unrestricted => request,
-        TransportRule::HttpsOnly => request.config().https_only(true).build(),
-        TransportRule::LoopbackDevelopment => request.config().max_redirects(0).build(),
+fn send_control_request(
+    url: &str,
+    request: &impl Serialize,
+) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
+    let policy = crate::security::compiled();
+    crate::security::check_origin(&policy, url)?;
+    let result = bounded_agent(policy.transport_rule(), METADATA_TIMEOUT)
+        .post(url)
+        .send_json(request);
+    let response = handle_network_result(result)?;
+    if !response.status().is_success() {
+        return Err(NetworkError::Server {
+            status: response.status().as_u16(),
+        }
+        .into());
     }
+    Ok(response)
 }
 
 pub fn patch_check_request_default(
@@ -91,8 +115,7 @@ pub fn patch_check_request_default(
     request: PatchCheckRequest,
 ) -> anyhow::Result<PatchCheckResponse> {
     shorebird_info!("Sending patch check request: {}", request.log_line());
-    let result = with_transport_rule(ureq::post(url)).send_json(&request);
-    let response = handle_network_result(result)?;
+    let response = send_control_request(url, &request)?;
     let parsed = response.into_body().read_json()?;
     shorebird_debug!("Patch check response: {:?}", parsed);
     Ok(parsed)
@@ -120,7 +143,7 @@ pub(crate) fn patch_check_v2(
     if let Some(number) = current_patch {
         fields.insert("current_patch_number".into(), serde_json::json!(number));
     }
-    let response = handle_network_result(with_transport_rule(ureq::post(url)).send_json(&request))?;
+    let response = send_control_request(url, &request)?;
     let mut bytes = Vec::new();
     response
         .into_body()
@@ -131,71 +154,257 @@ pub(crate) fn patch_check_v2(
     Ok(bytes)
 }
 
-/// Default download implementation that streams to a file with Range header
-/// support for resuming partial downloads.
-pub fn download_to_path_default(
+fn invalid_download(message: &'static str) -> anyhow::Error {
+    anyhow::Error::new(UpdateError::BadServerResponse).context(message)
+}
+
+fn bounded_artifact_response(
+    url: &str,
+    resume_from: u64,
+    timeout: Duration,
+) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
+    let policy = crate::security::compiled();
+    let rule = policy.transport_rule();
+    let started = Instant::now();
+    let mut target = url::Url::parse(url).map_err(|_| invalid_download("Invalid artifact URL"))?;
+    for hop in 0..=MAX_ARTIFACT_REDIRECTS {
+        validate_artifact_target(&target, &policy)?;
+        target.set_fragment(None);
+        let remaining = timeout.saturating_sub(started.elapsed());
+        ensure!(!remaining.is_zero(), NetworkError::Transport);
+        // Build a fresh GET so the previous request's grant stays with its URL.
+        let mut request = bounded_agent(rule, remaining)
+            .get(target.as_str())
+            .header(header::ACCEPT_ENCODING, "identity");
+        if resume_from > 0 {
+            request = request.header(header::RANGE, format!("bytes={resume_from}-"));
+        }
+        let response = match request.call() {
+            Err(ureq::Error::StatusCode(416)) if resume_from > 0 => {
+                return Err(invalid_download(
+                    "Artifact server refused the requested range",
+                ));
+            }
+            result @ (Ok(_)
+            | Err(
+                ureq::Error::StatusCode(_)
+                | ureq::Error::HostNotFound
+                | ureq::Error::ConnectionFailed
+                | ureq::Error::Timeout(_)
+                | ureq::Error::Io(_),
+            )) => handle_network_result(result)?,
+            // Other ureq errors can include the request URI, which may carry
+            // a signed download grant.
+            Err(_) => return Err(invalid_download("Invalid artifact HTTP response")),
+        };
+        let status = response.status();
+        if !status.is_redirection() {
+            return Ok(response);
+        }
+        ensure!(
+            rule != TransportRule::LoopbackDevelopment
+                && hop < MAX_ARTIFACT_REDIRECTS
+                && matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308),
+            invalid_download("Artifact redirect refused")
+        );
+        let location = single_header(response.headers(), header::LOCATION)?
+            .filter(|value| !value.is_empty() && !value.starts_with('#'))
+            .ok_or_else(|| invalid_download("Missing artifact redirect destination"))?;
+        target = target
+            .join(location)
+            .map_err(|_| invalid_download("Invalid artifact redirect destination"))?;
+    }
+    Err(invalid_download("Too many artifact redirects"))
+}
+
+fn validate_artifact_target(
+    target: &url::Url,
+    policy: &crate::security::CompiledPolicy,
+) -> anyhow::Result<()> {
+    ensure!(
+        matches!(target.scheme(), "http" | "https")
+            && target.username().is_empty()
+            && target.password().is_none(),
+        invalid_download("Invalid artifact URL origin")
+    );
+    crate::security::check_origin(policy, target.as_str())
+        .map_err(|_| invalid_download("Artifact URL origin refused"))
+}
+
+pub(crate) fn discard_download_file(dest: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(dest) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => result.with_file_context(FileOperation::DeleteFile, dest),
+    }
+}
+
+fn check_prefix(dest: &Path, offset: u64, limit: u64) -> anyhow::Result<()> {
+    ensure!(
+        offset < limit
+            && std::fs::symlink_metadata(dest)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == offset),
+        invalid_download("Local artifact prefix does not match the requested range")
+    );
+    Ok(())
+}
+
+/// Stream an artifact, validating the range before opening a file for append.
+fn download_to_path_default(
     url: &str,
     dest: &Path,
     resume_from: u64,
+    limit: u64,
+    timeout: Duration,
 ) -> anyhow::Result<DownloadResult> {
-    let mut request = ureq::get(url);
-    if resume_from > 0 {
-        request = request.header("Range", &format!("bytes={resume_from}-"));
+    let result = (|| {
+        if resume_from > 0 {
+            check_prefix(dest, resume_from, limit)?;
+        } else {
+            discard_download_file(dest)?;
+        }
+        let response = bounded_artifact_response(url, resume_from, timeout)?;
+        let (offset, content_length) = artifact_length(&response, resume_from, limit)?;
+        let mut file = if offset > 0 {
+            check_prefix(dest, offset, limit)?;
+            let mut options = OpenOptions::new();
+            options.write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            let mut file = options
+                .open(dest)
+                .with_file_context(FileOperation::WriteFile, dest)?;
+            let metadata = file.metadata()?;
+            ensure!(
+                metadata.is_file() && metadata.len() == offset,
+                invalid_download("Local artifact prefix changed before append")
+            );
+            file.seek(SeekFrom::Start(offset))
+                .with_file_context(FileOperation::WriteFile, dest)?;
+            file
+        } else {
+            // A 200 ignores any requested range. Discard the old prefix.
+            discard_download_file(dest)?;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest)
+                .with_file_context(FileOperation::CreateFile, dest)?
+        };
+        let written = copy_body_to_file(
+            &mut response.into_body().as_reader(),
+            &mut file,
+            dest,
+            content_length.unwrap_or(limit) - offset,
+        )?;
+        let total_bytes = offset + written;
+        ensure!(
+            content_length.is_none_or(|expected| total_bytes == expected),
+            invalid_download("Artifact body is shorter than its declared size")
+        );
+        Ok(DownloadResult {
+            total_bytes,
+            content_length,
+        })
+    })();
+    if result.as_ref().is_err_and(|error: &anyhow::Error| {
+        error.downcast_ref::<UpdateError>() == Some(&UpdateError::BadServerResponse)
+    }) {
+        discard_download_file(dest)?;
     }
-    let result = with_transport_rule(request).call();
-    let response = handle_network_result(result)?;
-    let status = response.status();
-
-    // Determine total file size from headers.
-    let content_length = if status == 206 {
-        parse_content_range_total(response.headers())
-    } else {
-        // 200: Content-Length is the full file size.
-        response
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-    };
-
-    // Only resume (append) when the server actually returned 206.
-    // If the server ignored our Range header and returned 200, start fresh.
-    let mut file = if status == 206 && resume_from > 0 {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .open(dest)
-            .with_file_context(FileOperation::WriteFile, dest)?;
-        f.seek(SeekFrom::Start(resume_from))
-            .with_file_context(FileOperation::WriteFile, dest)?;
-        f
-    } else {
-        // Fresh download (200 OK or server ignored Range): create/truncate.
-        File::create(dest).with_file_context(FileOperation::CreateFile, dest)?
-    };
-
-    copy_body_to_file(&mut response.into_body().as_reader(), &mut file, dest)?;
-
-    let total_bytes = std::fs::metadata(dest)
-        .with_file_context(FileOperation::ReadFile, dest)?
-        .len();
-
-    Ok(DownloadResult {
-        total_bytes,
-        content_length,
-    })
+    result
 }
 
-/// How long an event post may take. The flush that sends it holds a lock
-/// other flushes wait on, so one that never gets an answer must give up.
-const REPORT_EVENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+fn artifact_length(
+    response: &ureq::http::Response<ureq::Body>,
+    resume_from: u64,
+    limit: u64,
+) -> anyhow::Result<(u64, Option<u64>)> {
+    let headers = response.headers();
+    ensure!(
+        single_header(headers, header::CONTENT_ENCODING)?
+            .is_none_or(|value| value.eq_ignore_ascii_case("identity")),
+        invalid_download("Unexpected artifact content encoding")
+    );
+    let response_length = single_header(headers, header::CONTENT_LENGTH)?
+        .map(|value| {
+            decimal(value).ok_or_else(|| invalid_download("Invalid artifact Content-Length"))
+        })
+        .transpose()?;
+    if let Some(transfer) = single_header(headers, header::TRANSFER_ENCODING)? {
+        ensure!(
+            transfer.eq_ignore_ascii_case("chunked")
+                && response.version() == ureq::http::Version::HTTP_11
+                && response_length.is_none(),
+            invalid_download("Invalid artifact Transfer-Encoding or conflicting length")
+        );
+    }
+    let range = single_header(headers, header::CONTENT_RANGE)?;
+    match response.status() {
+        StatusCode::OK => {
+            ensure!(
+                range.is_none() && response_length.is_none_or(|length| length <= limit),
+                invalid_download("Invalid full artifact response size or range")
+            );
+            Ok((0, response_length))
+        }
+        StatusCode::PARTIAL_CONTENT => {
+            let (start, end, total) = range
+                .and_then(parse_content_range)
+                .ok_or_else(|| invalid_download("Missing or malformed artifact Content-Range"))?;
+            ensure!(
+                resume_from > 0
+                    && start == resume_from
+                    && start <= end
+                    && end.checked_add(1) == Some(total)
+                    && total <= limit
+                    && response_length.is_none_or(|length| length == total - start),
+                invalid_download("Artifact Content-Range does not match the requested suffix")
+            );
+            Ok((start, Some(total)))
+        }
+        _ => Err(invalid_download("Unsupported artifact response status")),
+    }
+}
+
+fn single_header(headers: &HeaderMap, name: header::HeaderName) -> anyhow::Result<Option<&str>> {
+    let mut values = headers.get_all(name).into_iter();
+    let value = values.next();
+    ensure!(
+        values.next().is_none(),
+        invalid_download("Duplicate artifact response header")
+    );
+    value
+        .map(|value| {
+            value
+                .to_str()
+                .map_err(|_| invalid_download("Invalid artifact response header"))
+        })
+        .transpose()
+}
+
+fn decimal(value: &str) -> Option<u64> {
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        value.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (unit, range) = value.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (bounds, total) = range.split_once('/')?;
+    let (start, end) = bounds.split_once('-')?;
+    Some((decimal(start)?, decimal(end)?, decimal(total)?))
+}
 
 pub fn report_event_default(url: &str, request: CreatePatchEventRequest) -> anyhow::Result<()> {
-    let result = with_transport_rule(ureq::post(url))
-        .config()
-        .timeout_global(Some(REPORT_EVENT_TIMEOUT))
-        .build()
-        .send_json(&request);
-    handle_network_result(result)?;
+    send_control_request(url, &request)?;
     Ok(())
 }
 
@@ -250,7 +459,10 @@ fn handle_network_result(
         // why the server couldn't be reached (an untrusted certificate, a DNS
         // failure, a refused connection) instead of only that it couldn't.
         Err(
-            e @ (ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::Io(_)),
+            e @ (ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::Timeout(_)
+            | ureq::Error::Io(_)),
         ) => Err(anyhow::Error::new(e).context(NetworkError::Transport)),
         Err(e) => bail!(e),
     }
@@ -265,29 +477,36 @@ fn copy_body_to_file(
     body: &mut impl Read,
     file: &mut impl Write,
     dest: &Path,
-) -> anyhow::Result<()> {
+    limit: u64,
+) -> anyhow::Result<u64> {
     let mut buf = vec![0u8; 64 * 1024];
+    let mut written = 0;
     loop {
-        let n = match body.read(&mut buf) {
-            Ok(0) => return Ok(()),
+        let remaining = limit - written;
+        let read_size = remaining.saturating_add(1).min(buf.len() as u64) as usize;
+        let n = match body.read(&mut buf[..read_size]) {
+            Ok(0) => return Ok(written),
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.get_ref()
+                        .and_then(|cause| cause.downcast_ref::<ureq::Error>()),
+                    Some(ureq::Error::Protocol(_) | ureq::Error::BodyStalled),
+                ) =>
+            {
+                return Err(invalid_download("Invalid artifact body framing"));
+            }
             Err(e) => return Err(anyhow::Error::new(e).context(NetworkError::Transport)),
         };
+        ensure!(
+            n as u64 <= remaining,
+            invalid_download("Artifact body exceeds its size limit")
+        );
         file.write_all(&buf[..n])
             .with_file_context(FileOperation::WriteFile, dest)?;
+        written += n as u64;
     }
-}
-
-/// Parses the total file size from a Content-Range header.
-/// Expected format: `bytes start-end/total` (e.g. `bytes 100-199/1000`).
-/// Returns `None` if the header is missing, malformed, or the total is `*`.
-fn parse_content_range_total(headers: &ureq::http::HeaderMap) -> Option<u64> {
-    headers
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit('/').next())
-        .and_then(|v| v.parse::<u64>().ok())
 }
 
 #[cfg(test)]
@@ -312,7 +531,7 @@ pub fn testing_set_network_hooks(
         Some(config) => {
             config.network_hooks = NetworkHooks {
                 patch_check_request_fn,
-                download_to_path_fn,
+                download_to_path_fn: Some(download_to_path_fn),
                 report_event_fn,
             };
         }
@@ -530,16 +749,20 @@ pub fn download_to_path(
     url: &str,
     path: &Path,
     resume_from: u64,
+    limit: u64,
 ) -> anyhow::Result<DownloadResult> {
     shorebird_info!("Downloading patch artifact");
     // Download URLs come from the server response, not from the admitted
     // base_url, so a hardened release checks each one before any request.
-    crate::security::check_origin(&crate::security::compiled(), url)?;
+    crate::security::check_origin(&crate::security::compiled(), url)
+        .map_err(|error| invalid_download("Artifact URL origin refused").context(error))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_file_context(FileOperation::CreateDir, parent)?;
     }
-    let download_hook = network_hooks.download_to_path_fn;
-    let result = download_hook(url, path, resume_from)?;
+    let result = match network_hooks.download_to_path_fn {
+        Some(download) => download(url, path, resume_from),
+        None => download_to_path_default(url, path, resume_from, limit, TRANSFER_TIMEOUT),
+    }?;
     shorebird_info!(
         "Downloaded patch to: {:?} ({} bytes)",
         path,
@@ -731,8 +954,7 @@ mod tests {
             },
         );
         assert!(result.is_err());
-        let result = (network_hooks.download_to_path_fn)("", std::path::Path::new("/tmp/test"), 0);
-        assert!(result.is_err());
+        assert!(network_hooks.download_to_path_fn.is_none());
     }
 
     #[test]
@@ -745,32 +967,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_content_range_total_valid() {
-        let mut headers = ureq::http::HeaderMap::new();
-        headers.insert("content-range", "bytes 100-199/1000".parse().unwrap());
-        assert_eq!(super::parse_content_range_total(&headers), Some(1000));
-    }
-
-    #[test]
-    fn parse_content_range_total_missing() {
-        let headers = ureq::http::HeaderMap::new();
-        assert_eq!(super::parse_content_range_total(&headers), None);
-    }
-
-    #[test]
-    fn parse_content_range_total_unknown_size() {
-        let mut headers = ureq::http::HeaderMap::new();
-        headers.insert("content-range", "bytes 100-199/*".parse().unwrap());
-        assert_eq!(super::parse_content_range_total(&headers), None);
-    }
-
-    #[test]
     fn download_to_path_no_internet() {
-        let dest = std::path::Path::new("/tmp/updater_test_no_internet");
+        let dir = tempfile::tempdir().unwrap();
         let result = super::download_to_path_default(
             "http://asdfasdfasdfasdfasdf.asdfasdf/patch/1",
-            dest,
+            &dir.path().join("artifact"),
             0,
+            super::MAX_DIFF_DOWNLOAD_BYTES,
+            super::TRANSFER_TIMEOUT,
         );
         assert!(result.is_err());
         assert_eq!(
@@ -858,7 +1062,8 @@ mod tests {
     #[test]
     fn copy_body_to_file_copies_whole_body() {
         let mut out = Vec::new();
-        super::copy_body_to_file(&mut &b"patch bytes"[..], &mut out, Path::new("dest")).unwrap();
+        super::copy_body_to_file(&mut &b"patch bytes"[..], &mut out, Path::new("dest"), 11)
+            .unwrap();
         assert_eq!(out, b"patch bytes");
     }
 
@@ -869,6 +1074,7 @@ mod tests {
             &mut DroppedBody { data: b"partial" },
             &mut out,
             Path::new("dest"),
+            10,
         )
         .unwrap_err();
 
@@ -886,9 +1092,13 @@ mod tests {
 
     #[test]
     fn copy_body_to_file_write_failure_is_file_error() {
-        let err =
-            super::copy_body_to_file(&mut &b"patch bytes"[..], &mut FullDisk, Path::new("dest"))
-                .unwrap_err();
+        let err = super::copy_body_to_file(
+            &mut &b"patch bytes"[..],
+            &mut FullDisk,
+            Path::new("dest"),
+            11,
+        )
+        .unwrap_err();
 
         assert_eq!(
             crate::updater::classify_failure(&err),
@@ -897,6 +1107,199 @@ mod tests {
         assert!(err
             .to_string()
             .starts_with("Failed to write to file 'dest'"));
+    }
+
+    fn raw_artifact_server(
+        response: &'static [u8],
+        pause: std::time::Duration,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/artifact", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(super::CONNECT_TIMEOUT))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut request = String::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            socket.write_all(response).unwrap();
+            std::thread::sleep(pause);
+            request.to_ascii_lowercase()
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn body_limit_applies_to_chunked_and_close_delimited_downloads() {
+        for (response, body) in [
+            (
+                &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"[..],
+                &b"abcd"[..],
+            ),
+            (
+                &b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabcd"[..],
+                &b"abcd"[..],
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("patch");
+            for limit in [3, 4] {
+                let (url, server) = raw_artifact_server(response, std::time::Duration::ZERO);
+                let result =
+                    super::download_to_path_default(&url, &path, 0, limit, super::TRANSFER_TIMEOUT);
+                let request = server.join().unwrap();
+                assert!(request.contains("accept-encoding: identity\r\n"));
+                if limit == 3 {
+                    assert!(result.unwrap_err().to_string().contains("size limit"));
+                    assert!(!path.exists());
+                } else {
+                    let download = result.unwrap();
+                    assert_eq!(download.total_bytes, 4);
+                    assert_eq!(download.content_length, None);
+                    assert_eq!(std::fs::read(&path).unwrap(), body);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_artifact_lengths_and_framing_are_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patch");
+        for response in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Encoding: gzip\r\n\r\nabcd"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\nx\r\n"[..],
+        ] {
+            let (url, server) = raw_artifact_server(response, std::time::Duration::ZERO);
+            let error = super::download_to_path_default(&url, &path, 0, 4, super::TRANSFER_TIMEOUT)
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<crate::UpdateError>(),
+                Some(&crate::UpdateError::BadServerResponse),
+                "{error:#}"
+            );
+            assert!(!path.exists());
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_partial_responses_and_discards_the_prefix() {
+        let mut server = mockito::Server::new();
+        let url = format!("{}/artifact", server.url());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patch");
+        for (range, body) in [
+            (None, "cd"),
+            (Some("bytes 1-3/4"), "bcd"),
+            (Some("bytes 2-4/4"), "cde"),
+            (Some("bytes 2-3/5"), "cd"),
+            (Some("bytes 2-4/5"), "cde"),
+            (Some("bytes 2-3/*"), "cd"),
+            (Some("bytes 2-3/4"), "c"),
+            (Some("bytes 2-3/4"), "cde"),
+        ] {
+            std::fs::write(&path, b"ab").unwrap();
+            let mut fixture = server
+                .mock("GET", "/artifact")
+                .match_header("range", "bytes=2-")
+                .with_status(206)
+                .with_body(body);
+            if let Some(range) = range {
+                fixture = fixture.with_header("content-range", range);
+            }
+            let fixture = fixture.create();
+            let error = super::download_to_path_default(&url, &path, 2, 4, super::TRANSFER_TIMEOUT)
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<crate::UpdateError>(),
+                Some(&crate::UpdateError::BadServerResponse),
+                "{range:?}: {error:#}"
+            );
+            assert!(!path.exists(), "{range:?}");
+            fixture.assert();
+            fixture.remove();
+        }
+    }
+
+    #[test]
+    fn unsolicited_range_and_incompatible_local_prefix_fail() {
+        let mut server = mockito::Server::new();
+        let url = format!("{}/artifact", server.url());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patch");
+        let fixture = server
+            .mock("GET", "/artifact")
+            .match_header("range", mockito::Matcher::Missing)
+            .with_status(206)
+            .with_header("content-range", "bytes 0-3/4")
+            .with_body("abcd")
+            .expect(1)
+            .create();
+        std::fs::write(&path, b"abc").unwrap();
+        assert!(
+            super::download_to_path_default(&url, &path, 2, 4, super::TRANSFER_TIMEOUT).is_err()
+        );
+        assert!(!path.exists());
+        assert!(
+            super::download_to_path_default(&url, &path, 0, 4, super::TRANSFER_TIMEOUT).is_err()
+        );
+        assert!(!path.exists());
+        fixture.assert();
+    }
+
+    #[test]
+    fn ignored_range_restarts_from_zero() {
+        let mut server = mockito::Server::new();
+        let url = format!("{}/artifact", server.url());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patch");
+        std::fs::write(&path, b"bad").unwrap();
+        let fixture = server
+            .mock("GET", "/artifact")
+            .match_header("range", "bytes=3-")
+            .with_status(200)
+            .with_body("abcd")
+            .create();
+        let result =
+            super::download_to_path_default(&url, &path, 3, 4, super::TRANSFER_TIMEOUT).unwrap();
+        assert_eq!(result.total_bytes, 4);
+        assert_eq!(result.content_length, Some(4));
+        assert_eq!(std::fs::read(path).unwrap(), b"abcd");
+        fixture.assert();
+    }
+
+    #[test]
+    fn transfer_deadline_covers_the_body_and_retains_the_prefix() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("patch");
+        let (url, server) = raw_artifact_server(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab",
+            Duration::from_secs(1),
+        );
+        let error = super::download_to_path_default(&url, &path, 0, 4, Duration::from_millis(500))
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<super::NetworkError>(),
+            Some(&super::NetworkError::Transport)
+        );
+        assert!(format!("{error:#}").contains("timeout"));
+        assert_eq!(std::fs::read(path).unwrap(), b"ab");
+        server.join().unwrap();
     }
 
     #[test]
@@ -956,7 +1359,10 @@ mod tests {
     }
 
     mod hardened_transport {
-        use crate::network::{download_to_path, with_transport_rule_for, NetworkHooks};
+        use crate::network::{
+            bounded_agent, download_to_path, send_control_request, validate_artifact_target,
+            NetworkError, NetworkHooks, MAX_DIFF_DOWNLOAD_BYTES, METADATA_TIMEOUT,
+        };
         use crate::security::{testing_set_compiled_policy, TransportRule};
 
         fn refusing_hook(
@@ -992,7 +1398,7 @@ mod tests {
         fn hardened_download_refuses_http_under(policy: crate::security::CompiledPolicy) {
             let tmp = tempfile::tempdir().unwrap();
             let refusing = NetworkHooks {
-                download_to_path_fn: refusing_hook,
+                download_to_path_fn: Some(refusing_hook),
                 ..NetworkHooks::default()
             };
             testing_set_compiled_policy(Some(policy));
@@ -1001,21 +1407,24 @@ mod tests {
                 "http://cdn.example.com/p",
                 &tmp.path().join("p"),
                 0,
+                MAX_DIFF_DOWNLOAD_BYTES,
             );
             let creds = download_to_path(
                 &refusing,
                 "https://u:p@cdn.example.com/p",
                 &tmp.path().join("p"),
                 0,
+                MAX_DIFF_DOWNLOAD_BYTES,
             );
             let https = download_to_path(
                 &NetworkHooks {
-                    download_to_path_fn: accepting_hook,
+                    download_to_path_fn: Some(accepting_hook),
                     ..NetworkHooks::default()
                 },
                 "https://cdn.example.com/p",
                 &tmp.path().join("p"),
                 0,
+                MAX_DIFF_DOWNLOAD_BYTES,
             );
             testing_set_compiled_policy(None);
             assert!(http.unwrap_err().to_string().contains("https origin"));
@@ -1027,54 +1436,137 @@ mod tests {
         fn legacy_download_still_accepts_http() {
             let tmp = tempfile::tempdir().unwrap();
             let hooks = NetworkHooks {
-                download_to_path_fn: accepting_hook,
+                download_to_path_fn: Some(accepting_hook),
                 ..NetworkHooks::default()
             };
-            assert!(
-                download_to_path(&hooks, "http://cdn.example.com/p", &tmp.path().join("p"), 0)
-                    .is_ok()
-            );
+            assert!(download_to_path(
+                &hooks,
+                "http://cdn.example.com/p",
+                &tmp.path().join("p"),
+                0,
+                MAX_DIFF_DOWNLOAD_BYTES,
+            )
+            .is_ok());
         }
 
         #[test]
         fn https_only_rule_refuses_plain_http_requests() {
             let mut server = mockito::Server::new();
             let mock = server.mock("GET", "/p").with_status(200).expect(0).create();
-            let result = with_transport_rule_for(
-                TransportRule::HttpsOnly,
-                ureq::get(format!("{}/p", server.url())),
-            )
-            .call();
+            let result = bounded_agent(TransportRule::HttpsOnly, METADATA_TIMEOUT)
+                .get(format!("{}/p", server.url()))
+                .call();
             assert!(matches!(result, Err(ureq::Error::RequireHttpsOnly(_))));
             mock.assert();
         }
 
         #[test]
-        fn development_rule_refuses_redirects_but_legacy_follows_them() {
+        fn hardened_transport_ignores_environment_proxy() {
+            // Isolate environment changes from other tests in the harness.
+            const CHILD: &str = "SHOREBIRD_PROXY_TEST_CHILD";
+            if std::env::var_os(CHILD).is_some() {
+                for rule in [TransportRule::HttpsOnly, TransportRule::LoopbackDevelopment] {
+                    assert!(bounded_agent(rule, METADATA_TIMEOUT)
+                        .config()
+                        .proxy()
+                        .is_none());
+                }
+                assert!(bounded_agent(TransportRule::Unrestricted, METADATA_TIMEOUT)
+                    .config()
+                    .proxy()
+                    .is_some());
+                return;
+            }
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "network::tests::hardened_transport::hardened_transport_ignores_environment_proxy",
+                ])
+                .env(CHILD, "1")
+                .env("ALL_PROXY", "http://127.0.0.1:1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stdout)
+            );
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        }
+
+        #[test]
+        fn control_request_rejects_redirect_without_forwarding_post() {
+            let mut origin = mockito::Server::new();
+            let mut destination = mockito::Server::new();
+            let landed = destination.mock("POST", "/end").expect(0).create();
+            let redirect = origin
+                .mock("POST", "/start")
+                .with_status(307)
+                .with_header("location", &format!("{}/end", destination.url()))
+                .create();
+            let result = send_control_request(
+                &format!("{}/start", origin.url()),
+                &serde_json::json!({"client_id": "private-id"}),
+            );
+            assert_eq!(
+                result.unwrap_err().downcast_ref::<NetworkError>(),
+                Some(&NetworkError::Server { status: 307 })
+            );
+            redirect.assert();
+            landed.assert();
+        }
+
+        #[test]
+        fn redirect_targets_validate_https_and_redact_grants() {
+            let policy = crate::security::tests::hardened();
+            let base =
+                url::Url::parse("https://origin.example/a/start?grant=initial-secret").unwrap();
+            for location in [
+                "http://destination.example/final?grant=redirect-secret",
+                "https://user:password@destination.example/final?grant=redirect-secret",
+            ] {
+                let error =
+                    validate_artifact_target(&base.join(location).unwrap(), &policy).unwrap_err();
+                let message = format!("{error:#}");
+                assert!(!message.contains("initial-secret"));
+                assert!(!message.contains("redirect-secret"));
+                assert!(!message.contains("password"));
+            }
+            let relative = base.join("../final").unwrap();
+            validate_artifact_target(&relative, &policy).unwrap();
+            assert_eq!(relative.as_str(), "https://origin.example/final");
+        }
+
+        #[test]
+        fn development_refuses_artifact_redirect_and_legacy_sends_only_the_new_url() {
             let mut server = mockito::Server::new();
-            let target = format!("{}/final", server.url());
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("patch");
             let redirect = server
-                .mock("GET", "/start")
+                .mock("GET", "/a/start?grant=origin-secret")
                 .with_status(302)
-                .with_header("location", &target)
+                .with_header("location", "../final")
+                .with_header("set-cookie", "origin_secret=secret; Path=/")
                 .expect(2)
                 .create();
             let landed = server
                 .mock("GET", "/final")
-                .with_status(200)
+                .match_header("authorization", mockito::Matcher::Missing)
+                .match_header("cookie", mockito::Matcher::Missing)
+                .match_header("referer", mockito::Matcher::Missing)
+                .with_body("patch")
                 .expect(1)
                 .create();
-            let start = format!("{}/start", server.url());
-            let development =
-                with_transport_rule_for(TransportRule::LoopbackDevelopment, ureq::get(&start))
-                    .call();
-            // Not followed: the 302 itself comes back and /final is never
-            // contacted from the development rule (a redirect could leave
-            // loopback). The caller then fails on the non-artifact body.
-            assert_eq!(development.unwrap().status(), 302);
-            let legacy =
-                with_transport_rule_for(TransportRule::Unrestricted, ureq::get(&start)).call();
-            assert_eq!(legacy.unwrap().status(), 200);
+            let start = format!("{}/a/start?grant=origin-secret", server.url());
+            let mut development = crate::security::tests::hardened();
+            development.development_exceptions = true;
+            testing_set_compiled_policy(Some(development));
+            let result = download_to_path(&NetworkHooks::default(), &start, &path, 0, 5);
+            testing_set_compiled_policy(None);
+            assert!(result.unwrap_err().to_string().contains("redirect refused"));
+            assert!(!path.exists());
+            download_to_path(&NetworkHooks::default(), &start, &path, 0, 5).unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"patch");
             redirect.assert();
             landed.assert();
         }

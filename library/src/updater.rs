@@ -1003,14 +1003,40 @@ pub(crate) fn download_and_install_patch(
 
     let download_path =
         lifecycle::download_artifact_path(Path::new(&config.download_dir), patch.number);
+    let download_limit = if patch.encryption.is_some() {
+        crate::encrypted_patch::MAX_CIPHERTEXT_BYTES
+    } else {
+        crate::network::MAX_DIFF_DOWNLOAD_BYTES
+    };
+    let discard_delivery = || -> anyhow::Result<()> {
+        crate::network::discard_download_file(&download_path)?;
+        with_mut_state(|state| state.lifecycle().cleanup(patch.number))
+    };
 
-    if !matches!(action, DownloadAction::Complete) {
+    if matches!(action, DownloadAction::Complete) {
+        let metadata = fs::symlink_metadata(&download_path)
+            .with_file_context(FileOperation::GetMetadata, &download_path)?;
+        if !metadata.is_file() || metadata.len() > download_limit {
+            discard_delivery()?;
+            return Err(UpdateError::BadServerResponse)
+                .context("Cached artifact exceeds its size limit or is not a regular file");
+        }
+        shorebird_info!("Prior download already complete; skipping fetch.");
+    } else {
         let resume_from = match action {
-            DownloadAction::Resume { offset } => {
+            DownloadAction::Resume { offset }
+                if (1..download_limit).contains(&offset)
+                    && fs::symlink_metadata(&download_path)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == offset) =>
+            {
                 shorebird_info!("Resuming download from byte {}", offset);
                 offset
             }
-            _ => 0,
+            _ => {
+                // Delete stale bytes before committing the new offer identity.
+                crate::network::discard_download_file(&download_path)?;
+                0
+            }
         };
 
         // Record `Downloading` *before* the network call so we can detect
@@ -1024,17 +1050,22 @@ pub(crate) fn download_and_install_patch(
             )
         })?;
 
-        if let Some(parent) = download_path.parent() {
-            std::fs::create_dir_all(parent).with_file_context(FileOperation::CreateDir, parent)?;
-        }
-
-        // Consider supporting allowing the system to download for us (e.g. iOS).
         let dl_result = download_to_path(
             &config.network_hooks,
             &patch.download_url,
             &download_path,
             resume_from,
-        )?;
+            download_limit,
+        );
+        let dl_result = match dl_result {
+            Err(error)
+                if error.downcast_ref::<UpdateError>() == Some(&UpdateError::BadServerResponse) =>
+            {
+                discard_delivery()?;
+                return Err(error);
+            }
+            result => result?,
+        };
 
         // Server-side bug check: when the server told us Content-Length
         // ahead of time but delivered a different number of bytes,
@@ -1042,7 +1073,7 @@ pub(crate) fn download_and_install_patch(
         // surface obliquely through inflate failure.
         if let Some(expected) = dl_result.content_length {
             if dl_result.total_bytes != expected {
-                let _ = with_mut_state(|state| state.uninstall_patch(patch.number));
+                discard_delivery()?;
                 // Server declared a Content-Length it did not deliver: a server
                 // contract violation, tagged so the classifier reports `Server`.
                 return Err(UpdateError::BadServerResponse).context(format!(
@@ -1050,6 +1081,17 @@ pub(crate) fn download_and_install_patch(
                     dl_result.total_bytes
                 ));
             }
+        }
+
+        let metadata = fs::symlink_metadata(&download_path)
+            .with_file_context(FileOperation::GetMetadata, &download_path)?;
+        if !metadata.is_file()
+            || metadata.len() != dl_result.total_bytes
+            || metadata.len() > download_limit
+        {
+            discard_delivery()?;
+            return Err(UpdateError::BadServerResponse)
+                .context("Downloaded artifact exceeds its size limit or changed during transfer");
         }
 
         // Transition to `Downloaded`. The recorded size is the actual
@@ -1062,23 +1104,21 @@ pub(crate) fn download_and_install_patch(
                 .lifecycle_mut()
                 .record_download_complete(patch.number, dl_result.total_bytes)
         })?;
-    } else {
-        shorebird_info!("Prior download already complete; skipping fetch.");
     }
 
     crate::response_auth::persist_patch_authentication(config, patch.number, authentication)?;
-    install_downloaded_patch(config, patch, &download_path)
+    install_downloaded_patch(config, patch, &download_path, InflateLimits::FILE)
 }
 
 /// Inflates the compressed bytes at `download_path` into the lifecycle's
 /// installed location, hash-checks the result, and transitions the patch
-/// from `Downloaded` to `Installed`. Marks the patch `Bad` (with the
-/// appropriate reason) on inflate or hash-check failure so the next
-/// update cycle short-circuits via `decide_start`.
+/// from `Downloaded` to `Installed`. Deterministic reconstruction and hash
+/// failures mark the patch `Bad`. A reconstruction timeout leaves it `Downloaded`.
 fn install_downloaded_patch(
     config: &UpdateConfig,
     patch: &crate::network::Patch,
     download_path: &Path,
+    file_limits: InflateLimits,
 ) -> anyhow::Result<UpdateStatus> {
     if config.native_options.encrypted(config) {
         return crate::native_cache::install(config, patch, download_path);
@@ -1092,7 +1132,7 @@ fn install_downloaded_patch(
         match crate::encrypted_patch::decrypt(config, patch, &client_id, download_path) {
             Ok(plaintext) => {
                 let size = plaintext.len();
-                inflate_reader(plaintext, size, patch_base_rs, &installed_path)
+                inflate_reader(plaintext, size, patch_base_rs, &installed_path, file_limits)
             }
             // A key may become available after authenticated provisioning. Keep
             // the ciphertext resumable, but never promote an unauthenticated patch.
@@ -1105,14 +1145,20 @@ fn install_downloaded_patch(
             Err(error) => Err(error.context(UpdateError::CorruptPatch)),
         }
     } else {
-        inflate(download_path, patch_base_rs, &installed_path)
+        inflate(download_path, patch_base_rs, &installed_path, file_limits)
     };
     if let Err(e) = inflation {
-        // Inflate failed — bytes won't decompress. Deterministically bad.
-        // The error is returned as-is (message-preserving): content problems are
-        // already tagged `CorruptPatch` inside `validate_compressed_patch`, and a
-        // disk-full/permission IO cause stays downcastable for classification.
-        mark_patch_bad(patch.number, BadReason::InvalidPatchBytes);
+        if is_reconstruction_timeout(&e) {
+            let cleanup = fs::remove_file(&installed_path);
+            if !cleanup
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                cleanup.with_file_context(FileOperation::DeleteFile, &installed_path)?;
+            }
+        } else {
+            mark_patch_bad(patch.number, BadReason::InvalidPatchBytes);
+        }
         return Err(e);
     }
 
@@ -1272,10 +1318,13 @@ struct CountingReadSeek<RS> {
     bytes_read: std::sync::Arc<std::sync::atomic::AtomicU64>,
     seek_count: std::sync::Arc<std::sync::atomic::AtomicU64>,
     last_seek_pos: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    limits: InflateLimits,
+    deadline: std::time::Instant,
 }
 
 impl<RS: Read> Read for CountingReadSeek<RS> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        check_inflate_deadline(self.deadline)?;
         let n = self.inner.read(buf)?;
         self.bytes_read
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1285,6 +1334,10 @@ impl<RS: Read> Read for CountingReadSeek<RS> {
 
 impl<RS: Seek> Seek for CountingReadSeek<RS> {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        check_inflate_deadline(self.deadline)?;
+        if self.seek_count.load(std::sync::atomic::Ordering::Relaxed) >= self.limits.controls {
+            return Err(self.limits.control_error());
+        }
         let new_pos = self.inner.seek(pos)?;
         self.last_seek_pos
             .store(new_pos, std::sync::atomic::Ordering::Relaxed);
@@ -1294,20 +1347,95 @@ impl<RS: Seek> Seek for CountingReadSeek<RS> {
     }
 }
 
-/// Write wrapper that counts bytes written into a shared `AtomicU64`.
+#[derive(Debug)]
+enum InflateLimit {
+    Deadline,
+    Size(&'static str),
+}
+
+impl Display for InflateLimit {
+    fn fmt(&self, f: &mut Formatter) -> std::fmt::Result {
+        match self {
+            Self::Deadline => f.write_str("Patch reconstruction exceeded its time limit"),
+            Self::Size(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for InflateLimit {}
+
+fn check_inflate_deadline(deadline: std::time::Instant) -> std::io::Result<()> {
+    if std::time::Instant::now() >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            InflateLimit::Deadline,
+        ));
+    }
+    Ok(())
+}
+
+fn is_inflate_limit(error: &std::io::Error) -> bool {
+    get_inflate_limit(error).is_some()
+}
+
+fn get_inflate_limit(error: &std::io::Error) -> Option<&InflateLimit> {
+    error.get_ref()?.downcast_ref()
+}
+
+fn is_reconstruction_timeout(error: &anyhow::Error) -> bool {
+    matches!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .and_then(get_inflate_limit),
+        Some(InflateLimit::Deadline)
+    )
+}
+
+fn inflate_limit_error(
+    error: std::io::Error,
+    diagnostics: impl Display + Send + Sync + 'static,
+) -> anyhow::Error {
+    let corrupt = error.kind() == std::io::ErrorKind::InvalidData;
+    let error = anyhow::Error::new(error).context(diagnostics);
+    if corrupt {
+        error.context(UpdateError::CorruptPatch)
+    } else {
+        error
+    }
+}
+
+/// Count bytes for diagnostics and enforce the limit before each write.
 struct CountingWriter<W> {
     inner: W,
     bytes_written: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    limit: Option<u64>,
+    limit_message: &'static str,
+    limit_error: std::io::ErrorKind,
+    deadline: std::time::Instant,
 }
 
 impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        check_inflate_deadline(self.deadline)?;
+        let written = self
+            .bytes_written
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if self
+            .limit
+            .is_some_and(|limit| buf.len() as u64 > limit - written)
+        {
+            return Err(std::io::Error::new(
+                self.limit_error,
+                InflateLimit::Size(self.limit_message),
+            ));
+        }
         let n = self.inner.write(buf)?;
         self.bytes_written
             .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
+        check_inflate_deadline(self.deadline)?;
         self.inner.flush()
     }
 }
@@ -1368,7 +1496,12 @@ impl Display for InflateDiagnostics {
 /// the misleading "Decompression of patch failed" message. The decompression
 /// error is still surfaced via `.with_context(...)` so a genuine zstd
 /// corruption error remains visible in the chain.
-fn inflate<RS>(patch_path: &Path, base_r: RS, output_path: &Path) -> anyhow::Result<()>
+fn inflate<RS>(
+    patch_path: &Path,
+    base_r: RS,
+    output_path: &Path,
+    limits: InflateLimits,
+) -> anyhow::Result<()>
 where
     RS: Read + Seek,
 {
@@ -1377,7 +1510,48 @@ where
     let reader = std::io::BufReader::new(
         fs::File::open(patch_path).with_file_context(FileOperation::ReadFile, patch_path)?,
     );
-    inflate_reader(reader, size, base_r, output_path)
+    inflate_reader(reader, size, base_r, output_path, limits)
+}
+
+// A compressed transport can expand into a much larger instruction stream.
+// Cap what zstd can send into bipatch, separately from the reconstructed output.
+// The interpreter profile permits 32 bytes of bipatch framing over the image.
+const MAX_DECOMPRESSED_DIFF_BYTES: u64 = 128 * 1024 * 1024 + 32;
+const MAX_FILE_OUTPUT_BYTES: u64 = 128 * 1024 * 1024;
+pub(crate) const RECONSTRUCTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Clone, Copy)]
+pub(crate) struct InflateLimits {
+    pub diff_bytes: u64,
+    pub output_bytes: Option<u64>,
+    pub controls: u64,
+    pub timeout: std::time::Duration,
+}
+
+impl InflateLimits {
+    pub(crate) const FILE: Self = Self {
+        diff_bytes: MAX_DECOMPRESSED_DIFF_BYTES,
+        output_bytes: Some(MAX_FILE_OUTPUT_BYTES),
+        controls: MAX_FILE_OUTPUT_BYTES,
+        timeout: RECONSTRUCTION_TIMEOUT,
+    };
+
+    fn limit_error_kind(self) -> std::io::ErrorKind {
+        // Native limits depend on the configured image budget. Keep its
+        // ciphertext available if the app can provide a higher budget later.
+        if self.output_bytes.is_none() {
+            std::io::ErrorKind::Other
+        } else {
+            std::io::ErrorKind::InvalidData
+        }
+    }
+
+    fn control_error(self) -> std::io::Error {
+        std::io::Error::new(
+            self.limit_error_kind(),
+            InflateLimit::Size("Patch reconstruction exceeds its control limit"),
+        )
+    }
 }
 
 pub(crate) fn inflate_reader<R, RS>(
@@ -1385,6 +1559,7 @@ pub(crate) fn inflate_reader<R, RS>(
     patch_file_size: u64,
     base_r: RS,
     output_path: &Path,
+    limits: InflateLimits,
 ) -> anyhow::Result<()>
 where
     R: Read + Send + 'static,
@@ -1397,6 +1572,7 @@ where
         patch_file_size,
         base_r,
         std::io::BufWriter::new(output),
+        limits,
     )
     .map_err(|e| {
         if classify_failure(&e) == FailureCategory::CorruptPatch {
@@ -1434,6 +1610,7 @@ pub(crate) fn inflate_reader_to_writer<R, RS, W>(
     patch_file_size: u64,
     base_r: RS,
     output: W,
+    limits: InflateLimits,
 ) -> anyhow::Result<()>
 where
     R: Read + Send + 'static,
@@ -1445,6 +1622,8 @@ where
     use std::io::{SeekFrom, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+
+    let deadline = std::time::Instant::now() + limits.timeout;
 
     // Probe the base size by seeking to end, then reset. This also gives us
     // the first chance to discover problems with the base reader (e.g. an iOS
@@ -1482,6 +1661,10 @@ where
     let patch_w_counted = CountingWriter {
         inner: patch_w,
         bytes_written: Arc::clone(&decompressed_into_pipe),
+        limit: Some(limits.diff_bytes),
+        limit_message: "Decompressed patch instructions exceed their size limit",
+        limit_error: limits.limit_error_kind(),
+        deadline,
     };
     let patch_r_counted = CountingReader {
         inner: patch_r,
@@ -1492,6 +1675,8 @@ where
         bytes_read: Arc::clone(&base_bytes_read),
         seek_count: Arc::clone(&base_seek_count),
         last_seek_pos: Arc::clone(&base_last_seek_pos),
+        limits,
+        deadline,
     };
 
     let decompress = ZstdDecompressor::new();
@@ -1528,10 +1713,7 @@ where
         }
     }
 
-    // bipatch::Reader::new takes ownership of patch_r and base_r. Reading the
-    // bipatch header (4-byte magic + 4-byte version) happens here, plus the
-    // initial seek-to-end on the base reader to learn its length, so this is
-    // the first place a malformed patch or a bad base reader can surface.
+    // Reader::new takes both readers and consumes the eight-byte diff header.
     let mut fresh_r = match bipatch::Reader::new(patch_r_counted, base_r_counted) {
         Ok(r) => r,
         Err(e) => {
@@ -1541,6 +1723,12 @@ where
             // handle so we don't leak it.
             let dec_err = drain_decompress(decompress_handle);
             let diag = snapshot();
+            let dec_err = match dec_err {
+                Some(error) if is_inflate_limit(&error) => {
+                    return Err(inflate_limit_error(error, diag));
+                }
+                result => result,
+            };
             let corrupt = dec_err.as_ref().is_some_and(is_decompression_failure);
             let err: anyhow::Result<()> = Err(e).with_context(|| {
                 let mut msg = format!("Failed to initialize bipatch reader. {}", diag);
@@ -1557,12 +1745,13 @@ where
         }
     };
 
-    // Write out the resulting patched file to the new location, counting
-    // bytes via the wrapper. The legacy file adapter buffers its writes;
-    // native bounded sinks check each expanded write before accepting bytes.
     let mut output_w_counted = CountingWriter {
         inner: output,
         bytes_written: Arc::clone(&output_bytes_written),
+        limit: limits.output_bytes,
+        limit_message: "Reconstructed patch exceeds its size limit",
+        limit_error: limits.limit_error_kind(),
+        deadline,
     };
     let patch_result = std::io::copy(&mut fresh_r, &mut output_w_counted)
         .and_then(|count| {
@@ -1586,6 +1775,10 @@ where
         .map_err(|_| anyhow::anyhow!("Decompression thread panicked. {}", snapshot()))?;
 
     let diag = snapshot();
+    let decompress_result = match decompress_result {
+        Err(error) if is_inflate_limit(&error) => return Err(inflate_limit_error(error, diag)),
+        result => result,
+    };
 
     // Error attribution: when both errored, prefer patch_result. The
     // decompression side's error is overwhelmingly likely to be a downstream
@@ -1959,6 +2152,7 @@ pub fn start_update_thread() -> std::thread::JoinHandle<()> {
 mod tests {
     use serial_test::serial;
     use std::fs;
+    use std::io::Cursor;
     use std::path::Path;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -2554,6 +2748,46 @@ patch_verification: bogus_mode
     }
 
     #[test]
+    fn inflation_limits_bound_diff_and_output_separately() {
+        let mut compressed = Cursor::new(Vec::new());
+        patch::make_patch(
+            b"hello world".to_vec(),
+            b"hello tests".to_vec(),
+            &mut compressed,
+        );
+        let compressed = compressed.into_inner();
+
+        for (diff_limit, output_limit, message) in [
+            (
+                8,
+                64,
+                "Decompressed patch instructions exceed their size limit",
+            ),
+            (64, 3, "Reconstructed patch exceeds its size limit"),
+        ] {
+            let mut output = Vec::new();
+            let error = super::inflate_reader_to_writer(
+                Cursor::new(compressed.clone()),
+                compressed.len() as u64,
+                Cursor::new(b"hello world"),
+                &mut output,
+                super::InflateLimits {
+                    diff_bytes: diff_limit,
+                    output_bytes: Some(output_limit),
+                    ..super::InflateLimits::FILE
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                super::classify_failure(&error),
+                super::FailureCategory::CorruptPatch
+            );
+            assert!(format!("{error:#}").contains(message));
+            assert!(output.len() as u64 <= output_limit);
+        }
+    }
+
+    #[test]
     fn inflate_fails_with_corrupt_zstd_data_reports_bipatch_init_failure() {
         let tmp_dir = TempDir::new().unwrap();
         let patch_path = tmp_dir.path().join("corrupt.patch");
@@ -2568,7 +2802,8 @@ patch_verification: bogus_mode
         let output_path = tmp_dir.path().join("output");
         let base = std::io::Cursor::new(b"base content".to_vec());
 
-        let err = super::inflate(&patch_path, base, &output_path).unwrap_err();
+        let err = super::inflate(&patch_path, base, &output_path, super::InflateLimits::FILE)
+            .unwrap_err();
         let err_chain = format!("{:#}", err);
         // With the improved diagnostics, bipatch initialization is what
         // ultimately fails to read the header. The decompression error
@@ -2596,7 +2831,8 @@ patch_verification: bogus_mode
         let output_path = tmp_dir.path().join("output");
         let base = std::io::Cursor::new(b"base content".to_vec());
 
-        let err = super::inflate(&patch_path, base, &output_path).unwrap_err();
+        let err = super::inflate(&patch_path, base, &output_path, super::InflateLimits::FILE)
+            .unwrap_err();
         assert_eq!(
             super::classify_failure(&err),
             super::FailureCategory::CorruptPatch
@@ -2642,7 +2878,8 @@ patch_verification: bogus_mode
         let output_path = tmp_dir.path().join("output");
         let base = std::io::Cursor::new(b"base content".to_vec());
 
-        let err = super::inflate(&patch_path, base, &output_path).unwrap_err();
+        let err = super::inflate(&patch_path, base, &output_path, super::InflateLimits::FILE)
+            .unwrap_err();
         let err_chain = format!("{:#}", err);
 
         // Patch-side error is now reported as the primary cause; the
@@ -2684,7 +2921,8 @@ patch_verification: bogus_mode
         let output_path = tmp_dir.path().join("output");
         let base = std::io::Cursor::new(b"base bytes for the counter test".to_vec());
 
-        let err = super::inflate(&patch_path, base, &output_path).unwrap_err();
+        let err = super::inflate(&patch_path, base, &output_path, super::InflateLimits::FILE)
+            .unwrap_err();
         let err_chain = format!("{:#}", err);
 
         for needle in [
@@ -2728,6 +2966,7 @@ patch_verification: bogus_mode
             &diff_path,
             std::io::Cursor::new(base_blob.clone()),
             &output_path,
+            super::InflateLimits::FILE,
         )
         .unwrap();
         assert_eq!(fs::read(&output_path).unwrap(), vmcode);
@@ -2758,7 +2997,13 @@ patch_verification: bogus_mode
         let tmp_dir = TempDir::new().unwrap();
         let output_path = tmp_dir.path().join("installed");
         let base = fs::File::open(var("SHOREBIRD_E2E_BASE")).unwrap();
-        super::inflate(Path::new(&var("SHOREBIRD_E2E_DIFF")), base, &output_path).unwrap();
+        super::inflate(
+            Path::new(&var("SHOREBIRD_E2E_DIFF")),
+            base,
+            &output_path,
+            super::InflateLimits::FILE,
+        )
+        .unwrap();
         let expected = fs::read(var("SHOREBIRD_E2E_EXPECTED")).unwrap();
         let actual = fs::read(&output_path).unwrap();
         assert_eq!(actual.len(), expected.len(), "reconstructed size");
@@ -2784,7 +3029,7 @@ patch_verification: bogus_mode
         let output_path = tmp_dir.path().join("output");
         let base = std::io::Cursor::new(b"base content".to_vec());
 
-        let err = super::inflate(&patch_path, base, &output_path)
+        let err = super::inflate(&patch_path, base, &output_path, super::InflateLimits::FILE)
             .unwrap_err()
             .to_string();
         assert!(
@@ -3853,18 +4098,18 @@ patch_verification: bogus_mode
                 // If we have not yet finished with the config lock, this test has failed.
                 unreachable!("If the test has not terminated before this, set_config is likely being blocked by a patch check request, which should not happen");
             },
-            download_to_path_fn: |_url, _dest: &Path, _resume_from: u64| {
+            download_to_path_fn: Some(|_url, _dest: &Path, _resume_from: u64| {
                 Ok(crate::network::DownloadResult {
                     total_bytes: 0,
                     content_length: None,
                 })
-            },
+            }),
             report_event_fn: |_url, _event| Ok(()),
         };
 
         testing_set_network_hooks(
             hooks.patch_check_request_fn,
-            hooks.download_to_path_fn,
+            hooks.download_to_path_fn.unwrap(),
             hooks.report_event_fn,
         );
 
@@ -5739,6 +5984,7 @@ mod authenticated_transport_tests {
             &compressed,
             std::io::Cursor::new(b"nonempty native AOT snapshot".to_vec()),
             &installed,
+            InflateLimits::FILE,
         )?;
         assert_eq!(std::fs::read(&installed)?, ENVELOPE);
         let hash = crate::cache::hash_file(&installed)?;
@@ -5968,6 +6214,79 @@ mod authenticated_transport_tests {
             },
             |_, _| Ok(()),
         );
+    }
+
+    #[serial]
+    #[test]
+    fn reconstruction_timeout_retries_the_authenticated_download() -> Result<()> {
+        let tmp = TempDir::new()?;
+        init_authenticated_boot_test(&tmp);
+        BOOT_OFFER.store(1, std::sync::atomic::Ordering::SeqCst);
+        let config = with_config(|config| Ok(config.clone()))?;
+        let client_id = with_state(|state| Ok(state.client_id()))?;
+        let request = PatchCheckRequest::new(&config, &client_id, None);
+        let response = (config.network_hooks.patch_check_request_fn)(
+            &patches_check_url(&config.base_url),
+            request.clone(),
+        )?;
+        crate::response_auth::verify_response(&request, &response, &config)?;
+        let patch = response.patch.unwrap();
+        let compressed = replacement_transport();
+        let (download, installed) = with_mut_state(|state| {
+            let lifecycle = state.lifecycle_mut();
+            let download = lifecycle.download_artifact_path(patch.number);
+            fs::create_dir_all(download.parent().unwrap())?;
+            fs::write(&download, &compressed)?;
+            lifecycle.record_download_started(
+                patch.number,
+                &patch.download_identity(),
+                &patch.hash,
+                patch.hash_signature.as_deref(),
+            )?;
+            lifecycle.record_download_complete(patch.number, compressed.len() as u64)?;
+            Ok((download, lifecycle.installed_artifact_path(patch.number)))
+        })?;
+        let authentication_path = installed.with_file_name("authentication.json");
+        crate::response_auth::persist_patch_authentication(
+            &config,
+            patch.number,
+            response.authentication.as_ref(),
+        )?;
+        let authentication_before = fs::read(&authentication_path)?;
+
+        let error = with_updater_thread_lock(|_| {
+            install_downloaded_patch(
+                &config,
+                &patch,
+                &download,
+                InflateLimits {
+                    timeout: std::time::Duration::ZERO,
+                    ..InflateLimits::FILE
+                },
+            )
+        })
+        .unwrap_err();
+        assert!(is_reconstruction_timeout(&error), "{error:#}");
+        assert!(!installed.exists());
+        assert_eq!(fs::read(&download)?, compressed);
+        assert_eq!(fs::read(&authentication_path)?, authentication_before);
+        with_state(|state| {
+            assert!(state.next_boot_patch().is_none());
+            assert!(matches!(
+                state.lifecycle().read_state(patch.number),
+                Some(lifecycle::PatchState::Downloaded { .. })
+            ));
+            Ok(())
+        })?;
+
+        crate::config::with_config_mut(|config| {
+            config.as_mut().unwrap().network_hooks.download_to_path_fn =
+                Some(crate::network::UNEXPECTED_DOWNLOAD);
+        });
+        assert_eq!(update(None)?, UpdateStatus::UpdateInstalled);
+        assert_eq!(fs::read(installed)?, ENVELOPE);
+        assert_eq!(next_boot_patch()?.unwrap().number, patch.number);
+        Ok(())
     }
 
     fn install_authenticated(number: usize) -> Result<()> {
@@ -6493,9 +6812,12 @@ mod authenticated_transport_tests {
     }
     static TRANSPORT_BYTES: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     static TRANSPORT_OFFER_URLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static TRANSPORT_URL_OVERRIDE: Mutex<Option<String>> = Mutex::new(None);
     static TRANSPORT_WRONG_KEY: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
     static TRANSPORT_DOWNLOADS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    static TRANSPORT_KEY_CALLS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
     unsafe extern "C" fn transport_key(
@@ -6505,6 +6827,7 @@ mod authenticated_transport_tests {
         capacity: usize,
         written: *mut usize,
     ) -> bool {
+        TRANSPORT_KEY_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if capacity < 32 {
             return false;
         }
@@ -6545,7 +6868,9 @@ mod authenticated_transport_tests {
         });
         TRANSPORT_WRONG_KEY.store(true, std::sync::atomic::Ordering::SeqCst);
         TRANSPORT_DOWNLOADS.store(0, std::sync::atomic::Ordering::SeqCst);
+        TRANSPORT_KEY_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
         TRANSPORT_OFFER_URLS.lock().unwrap().clear();
+        *TRANSPORT_URL_OVERRIDE.lock().unwrap() = None;
         testing_set_network_hooks(
             |_, request| {
                 assert!(request.accept_encrypted_patch);
@@ -6582,10 +6907,16 @@ mod authenticated_transport_tests {
                     cache_key: "test-only".into(),
                 };
                 *TRANSPORT_BYTES.lock().unwrap() = ciphertext;
-                let download_url = format!(
-                    "http://example.invalid/private-patch?token={}",
-                    request.nonce
-                );
+                let download_url = TRANSPORT_URL_OVERRIDE
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| {
+                        format!(
+                            "http://example.invalid/private-patch?token={}",
+                            request.nonce
+                        )
+                    });
                 TRANSPORT_OFFER_URLS
                     .lock()
                     .unwrap()
@@ -6616,6 +6947,42 @@ mod authenticated_transport_tests {
             },
             |_, _| Ok(()),
         );
+    }
+
+    #[test]
+    #[serial]
+    fn invalid_encrypted_http_response_is_discarded_before_key_lookup() -> Result<()> {
+        let directory = TempDir::new()?;
+        setup_encrypted_native_update(&directory);
+        let mut server = mockito::Server::new();
+        *TRANSPORT_URL_OVERRIDE.lock().unwrap() = Some(format!("{}/artifact", server.url()));
+        crate::config::with_config_mut(|config| {
+            config.as_mut().unwrap().network_hooks.download_to_path_fn = None;
+        });
+        let response = server
+            .mock("GET", "/artifact")
+            .match_header("range", mockito::Matcher::Missing)
+            .with_status(206)
+            .with_header("content-range", "bytes 0-15/16")
+            .with_body([0; 16])
+            .create();
+        let error = update(None).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<UpdateError>(),
+            Some(&UpdateError::BadServerResponse)
+        );
+        assert_eq!(
+            TRANSPORT_KEY_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(next_boot_patch()?.is_none());
+        with_state(|state| {
+            assert!(state.lifecycle().read_state(1).is_none());
+            assert!(!state.lifecycle().download_artifact_path(1).exists());
+            Ok(())
+        })?;
+        response.assert();
+        Ok(())
     }
 
     #[test]

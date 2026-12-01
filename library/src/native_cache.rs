@@ -5,12 +5,12 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 
 #[derive(Debug)]
 pub(crate) struct ResourceLimit;
@@ -174,6 +174,23 @@ impl std::fmt::Display for TransportUnavailable {
 }
 impl std::error::Error for TransportUnavailable {}
 
+pub(crate) fn inflate_limits(image_bytes: u64) -> Result<crate::updater::InflateLimits> {
+    ensure!(image_bytes > 0, ResourceLimit);
+    // Stock bidiff advances by at least nine target bytes per nonterminal
+    // match. Allow two additional controls for initial seek and termination.
+    // Each control has three varints (at most ten bytes each), and the diff
+    // has an eight-byte header and one payload byte per reconstructed byte.
+    let controls = image_bytes / 9 + 2;
+    let diff_bytes = u128::from(image_bytes) + 8 + 30 * u128::from(controls);
+    let diff_bytes = u64::try_from(diff_bytes).unwrap_or(u64::MAX);
+    Ok(crate::updater::InflateLimits {
+        diff_bytes,
+        output_bytes: None,
+        controls,
+        timeout: crate::updater::RECONSTRUCTION_TIMEOUT,
+    })
+}
+
 pub(crate) fn reconstruct<W: Write>(
     config: &UpdateConfig,
     patch: &Patch,
@@ -181,6 +198,7 @@ pub(crate) fn reconstruct<W: Write>(
     ciphertext: &Path,
     output: W,
 ) -> Result<(W, u64)> {
+    let limits = inflate_limits(config.native_options.max_image_bytes)?;
     let plaintext =
         crate::encrypted_patch::decrypt(config, patch, client_id, ciphertext).map_err(|error| {
             if config.selection_scope.is_some()
@@ -196,7 +214,13 @@ pub(crate) fn reconstruct<W: Write>(
     let compressed_size = plaintext.len();
     let base = crate::updater::patch_base(config)?;
     let mut output = BoundedHashWriter::new(output, config.native_options.max_image_bytes)?;
-    crate::updater::inflate_reader_to_writer(plaintext, compressed_size, base, &mut output)?;
+    crate::updater::inflate_reader_to_writer(
+        plaintext,
+        compressed_size,
+        base,
+        &mut output,
+        limits,
+    )?;
     let (output, size, hash) = output.finish();
     ensure!(hash == patch.hash, crate::UpdateError::CorruptPatch);
     crate::cache::check_patch_signature(
@@ -227,8 +251,13 @@ fn persist_ciphertext(config: &UpdateConfig, patch: &Patch, download: &Path) -> 
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
+        let (mut source, size) = crate::encrypted_patch::open_ciphertext(download)?;
         let mut destination = options.open(&temporary)?;
-        let size = std::io::copy(&mut File::open(download)?, &mut destination)?;
+        let copied = std::io::copy(&mut (&mut source).take(size), &mut destination)?;
+        ensure!(
+            copied == size && source.read(&mut [0; 1])? == 0,
+            "Ciphertext size changed during copy"
+        );
         destination.flush()?;
         destination.sync_all()?;
         let expected = &patch
@@ -398,6 +427,74 @@ pub(crate) fn seal_and_verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_diff_can_expand_past_its_wire_limit() {
+        use std::io::Cursor;
+
+        let target = vec![0x42; 1024];
+        let mut compressed = Cursor::new(Vec::new());
+        patch::make_patch(Vec::new(), target.clone(), &mut compressed);
+        let wire_limit = 64;
+        let compressed_size = compressed.get_ref().len() as u64;
+        assert!(compressed_size <= wire_limit);
+        assert!(target.len() as u64 > wire_limit);
+        compressed.set_position(0);
+        for image_limit in [target.len() as u64, i64::MAX as u64] {
+            let mut output = BoundedHashWriter::new(Vec::new(), image_limit).unwrap();
+            let limits = inflate_limits(image_limit).unwrap();
+            if image_limit == i64::MAX as u64 {
+                assert_eq!(limits.diff_bytes, u64::MAX);
+            }
+            crate::updater::inflate_reader_to_writer(
+                compressed.clone(),
+                compressed_size,
+                Cursor::new([]),
+                &mut output,
+                limits,
+            )
+            .unwrap();
+            let (output, size, _) = output.finish();
+            assert_eq!(size, target.len() as u64);
+            assert_eq!(output, target);
+        }
+    }
+
+    #[test]
+    fn native_reconstruction_checks_control_count_and_deadline() {
+        use comde::{com::Compressor, zstd::ZstdCompressor};
+        use std::io::Cursor;
+        use std::time::Duration;
+
+        // Bipatch header followed by three seek-only controls. A budget of
+        // one target byte allows two controls.
+        let mut raw = vec![0xdf, 0xb1, 0, 0, 0, 0x10, 0, 0];
+        raw.extend([0; 9]);
+        let mut compressed = Cursor::new(Vec::new());
+        ZstdCompressor::new()
+            .compress(&mut compressed, &mut Cursor::new(raw))
+            .unwrap();
+        let compressed = compressed.into_inner();
+        for (timeout, message) in [
+            (crate::updater::RECONSTRUCTION_TIMEOUT, "control limit"),
+            (Duration::ZERO, "time limit"),
+        ] {
+            let error = crate::updater::inflate_reader_to_writer(
+                Cursor::new(compressed.clone()),
+                compressed.len() as u64,
+                Cursor::new([]),
+                std::io::sink(),
+                crate::updater::InflateLimits {
+                    timeout,
+                    ..inflate_limits(1).unwrap()
+                },
+            )
+            .unwrap_err();
+            assert!(format!("{error:#}").contains(message));
+            assert!(is_resource_error(&error));
+        }
+    }
+
     #[test]
     fn anonymous_writer_rejects_invalid_sizes_and_overrun_before_mutation() {
         for (size, budget) in [(0, 1), (2, 1), (u64::MAX, u64::MAX)] {
