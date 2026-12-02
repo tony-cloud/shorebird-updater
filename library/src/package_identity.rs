@@ -304,7 +304,7 @@ mod macos {
         Ok(Some(team))
     }
 
-    fn canonical_url_path(url: CFTypeRef) -> Result<PathBuf, String> {
+    fn url_path(url: CFTypeRef) -> Result<PathBuf, String> {
         let mut bytes = [0; libc::PATH_MAX as usize];
         // SAFETY: callers keep the URL's owner alive. The CoreFoundation type
         // is checked before converting the URL into the writable buffer.
@@ -326,7 +326,12 @@ mod macos {
         if !path.is_absolute() {
             return Err("code identity path is not absolute".into());
         }
-        path.canonicalize()
+        Ok(path)
+    }
+
+    fn canonical_url_path(url: CFTypeRef) -> Result<PathBuf, String> {
+        url_path(url)?
+            .canonicalize()
             .map_err(|_| "cannot resolve code identity path".into())
     }
 
@@ -552,18 +557,6 @@ mod macos {
         Ok(path)
     }
 
-    fn resource_directory(bundle: &Owned, support_files: bool) -> Result<PathBuf, String> {
-        // SAFETY: bundle is live and the Copy calls return owned URLs.
-        let url = Owned(unsafe {
-            if support_files {
-                CFBundleCopySupportFilesDirectoryURL(bundle.0)
-            } else {
-                CFBundleCopyResourcesDirectoryURL(bundle.0)
-            }
-        });
-        canonical_url_path(url.0)
-    }
-
     fn policy_resource_owner(
         locator: &MacPolicyResource,
     ) -> Result<(StaticBundle, PathBuf), IntegrityFailure> {
@@ -574,11 +567,11 @@ mod macos {
         } else {
             open_nested_framework(&root.path, &locator.owner_bundle)?
         };
-        let base = selected_resource_base(&owner, locator)?;
-        Ok((owner, base))
+        let sealed_assets = selected_sealed_assets_path(&owner, locator)?;
+        Ok((owner, sealed_assets))
     }
 
-    fn selected_resource_base(
+    fn selected_sealed_assets_path(
         owner: &StaticBundle,
         locator: &MacPolicyResource,
     ) -> Result<PathBuf, IntegrityFailure> {
@@ -598,8 +591,13 @@ mod macos {
                 "cannot open the installed resource bundle".into(),
             ));
         }
-        let base = resource_directory(&bundle, true).map_err(unavailable)?;
-        let resources = resource_directory(&bundle, false).map_err(unavailable)?;
+        // SAFETY: bundle is live and the Copy calls return owned URLs.
+        let support_url = Owned(unsafe { CFBundleCopySupportFilesDirectoryURL(bundle.0) });
+        let resources_url = Owned(unsafe { CFBundleCopyResourcesDirectoryURL(bundle.0) });
+        let logical_base = url_path(support_url.0).map_err(unavailable)?;
+        let logical_resources = url_path(resources_url.0).map_err(unavailable)?;
+        let base = canonical_locator_path(&logical_base).map_err(unavailable)?;
+        let resources = canonical_locator_path(&logical_resources).map_err(unavailable)?;
         let assets_name = signed_assets_name(&owner.info).map_err(unavailable)?;
         let assets = canonical_locator_path(&resources.join(assets_name)).map_err(unavailable)?;
         let expected_yaml = assets.join("shorebird.yaml");
@@ -611,19 +609,26 @@ mod macos {
         {
             return Err(IntegrityFailure::PackageIdentityMismatch);
         }
-        Ok(base)
+        // The seal names Resources/... in a framework, even when that
+        // directory resolves to Versions/Current/Resources on disk.
+        let relative_resources = logical_resources
+            .strip_prefix(&logical_base)
+            .map_err(|_| IntegrityFailure::PackageIdentityMismatch)?;
+        let relative_assets = assets
+            .strip_prefix(&resources)
+            .map_err(|_| IntegrityFailure::PackageIdentityMismatch)?;
+        if relative_resources.as_os_str().is_empty() || relative_assets.as_os_str().is_empty() {
+            return Err(IntegrityFailure::PackageIdentityMismatch);
+        }
+        Ok(relative_resources.join(relative_assets))
     }
 
     fn check_resource_bytes(
         code: &Owned,
-        base: &Path,
-        path: &Path,
+        relative: &Path,
         bytes: &[u8],
     ) -> Result<(), IntegrityFailure> {
         let unavailable = IntegrityFailure::PackageIdentityUnavailable;
-        let relative = path
-            .strip_prefix(base)
-            .map_err(|_| IntegrityFailure::PackageIdentityMismatch)?;
         if relative.as_os_str().is_empty() {
             return Err(IntegrityFailure::PackageIdentityMismatch);
         }
@@ -674,8 +679,8 @@ mod macos {
             };
         }
         let _ = policy;
-        let (owner, base) = policy_resource_owner(&locator)?;
-        check_resource_bytes(&owner.code, &base, &locator.yaml_path, bytes)?;
+        let (owner, sealed_assets) = policy_resource_owner(&locator)?;
+        check_resource_bytes(&owner.code, &sealed_assets.join("shorebird.yaml"), bytes)?;
         Ok(locator)
     }
 
@@ -685,10 +690,11 @@ mod macos {
         supplied: Option<&[u8]>,
     ) -> Result<bool, IntegrityFailure> {
         let unavailable = IntegrityFailure::PackageIdentityUnavailable;
-        let path = locator.yaml_path.with_file_name(format!(
+        let scope_name = format!(
             "shorebird_release_scope_macos_{}.json",
             crate::config::current_arch()
-        ));
+        );
+        let path = locator.yaml_path.with_file_name(&scope_name);
         #[cfg(test)]
         if crate::integrity::tests::uses_synthetic_deployment(policy) {
             return Ok(
@@ -696,7 +702,7 @@ mod macos {
             );
         }
         let _ = policy;
-        let (owner, base) = policy_resource_owner(locator)?;
+        let (owner, sealed_assets) = policy_resource_owner(locator)?;
         let actual = match std::fs::symlink_metadata(&path) {
             Ok(entry) => entry,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -713,7 +719,7 @@ mod macos {
         if installed.len() > limit {
             return Ok(false);
         }
-        check_resource_bytes(&owner.code, &base, &path, &installed)?;
+        check_resource_bytes(&owner.code, &sealed_assets.join(scope_name), &installed)?;
         Ok(supplied == Some(installed.as_slice()))
     }
 
@@ -721,7 +727,21 @@ mod macos {
     mod tests {
         use super::*;
         use std::fs;
+        use std::os::unix::fs::symlink;
         use std::process::Command;
+
+        fn sign_bundle(path: &Path) {
+            let signed = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--timestamp=none"])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                signed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&signed.stderr)
+            );
+        }
 
         #[test]
         fn apple_team_requirement_accepts_only_safe_team_literals() {
@@ -775,19 +795,13 @@ mod macos {
                         selected_executable: path.join("Contents/MacOS/Fixture"),
                         yaml_path: path.join("Contents/Resources/flutter_assets/shorebird.yaml"),
                     };
-                    let base = selected_resource_base(&owner, &locator).unwrap();
-                    check_resource_bytes(
-                        &owner.code,
-                        &base,
-                        &locator.yaml_path,
-                        b"sealed resource",
-                    )
-                    .unwrap();
+                    let sealed_assets = selected_sealed_assets_path(&owner, &locator).unwrap();
+                    let sealed_yaml = sealed_assets.join("shorebird.yaml");
+                    check_resource_bytes(&owner.code, &sealed_yaml, b"sealed resource").unwrap();
                     assert_eq!(
                         check_resource_bytes(
                             &owner.code,
-                            &base,
-                            &locator.yaml_path,
+                            &sealed_yaml,
                             b"alternate signed YAML bytes"
                         ),
                         Err(IntegrityFailure::PackageIdentityMismatch)
@@ -795,10 +809,10 @@ mod macos {
 
                     let original_yaml = locator.yaml_path.clone();
                     locator.yaml_path = original_yaml.with_file_name("decoy.yaml");
-                    assert!(selected_resource_base(&owner, &locator).is_err());
+                    assert!(selected_sealed_assets_path(&owner, &locator).is_err());
                     locator.yaml_path = original_yaml;
                     locator.selected_executable = path.join("Contents/MacOS/Decoy");
-                    assert!(selected_resource_base(&owner, &locator).is_err());
+                    assert!(selected_sealed_assets_path(&owner, &locator).is_err());
                 }
                 return;
             }
@@ -827,16 +841,7 @@ mod macos {
             let resource = resources.join("shorebird.yaml");
             fs::write(&resource, b"sealed resource").unwrap();
             fs::write(resources.join("decoy.yaml"), b"sealed resource").unwrap();
-            let signed = Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-", "--timestamp=none"])
-                .arg(&root)
-                .output()
-                .unwrap();
-            assert!(
-                signed.status.success(),
-                "{}",
-                String::from_utf8_lossy(&signed.stderr)
-            );
+            sign_bundle(&root);
 
             for tampered in [false, true] {
                 let mut child = Command::new(&runner);
@@ -859,6 +864,84 @@ mod macos {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
+        }
+
+        #[test]
+        fn versioned_framework_verifies_sealed_assets() {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().canonicalize().unwrap().join("Fixture.app");
+            let framework = root.join("Contents/Frameworks/App.framework");
+            let version = framework.join("Versions/B");
+            let resources = version.join("Resources");
+            let assets = resources.join("custom_assets");
+            fs::create_dir_all(&assets).unwrap();
+            symlink("B", framework.join("Versions/Current")).unwrap();
+            symlink("Versions/Current/App", framework.join("App")).unwrap();
+            symlink("Versions/Current/Resources", framework.join("Resources")).unwrap();
+            fs::write(
+                resources.join("Info.plist"),
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>App</string>
+<key>CFBundleIdentifier</key><string>dev.shorebird.framework-resource-fixture</string>
+<key>CFBundlePackageType</key><string>FMWK</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>FLTAssetsPath</key><string>custom_assets</string>
+</dict></plist>"#,
+            )
+            .unwrap();
+            let executable = version.join("App");
+            fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+            let yaml_path = assets.join("shorebird.yaml");
+            let scope_name = format!(
+                "shorebird_release_scope_macos_{}.json",
+                crate::config::current_arch()
+            );
+            fs::write(&yaml_path, b"sealed YAML").unwrap();
+            let decoy = assets.join("decoy.yaml");
+            fs::write(&decoy, b"sealed YAML").unwrap();
+            fs::write(assets.join(&scope_name), b"sealed scope").unwrap();
+            sign_bundle(&framework);
+
+            let owner = open_nested_framework(&root, &framework).unwrap();
+            let mut locator = MacPolicyResource {
+                owner_bundle: framework.clone(),
+                selected_executable: executable,
+                yaml_path,
+            };
+            let sealed_assets = selected_sealed_assets_path(&owner, &locator).unwrap();
+            assert_eq!(sealed_assets, Path::new("Resources/custom_assets"));
+            let sealed_yaml = sealed_assets.join("shorebird.yaml");
+            check_resource_bytes(&owner.code, &sealed_yaml, b"sealed YAML").unwrap();
+            check_resource_bytes(
+                &owner.code,
+                &sealed_assets.join(scope_name),
+                b"sealed scope",
+            )
+            .unwrap();
+            assert_eq!(
+                check_resource_bytes(&owner.code, &sealed_yaml, b"alternate YAML"),
+                Err(IntegrityFailure::PackageIdentityMismatch)
+            );
+            locator.yaml_path = decoy;
+            assert_eq!(
+                selected_sealed_assets_path(&owner, &locator),
+                Err(IntegrityFailure::PackageIdentityMismatch)
+            );
+
+            let outside_resources = root.parent().unwrap().join("OutsideResources");
+            let outside_assets = outside_resources.join("custom_assets");
+            fs::create_dir_all(&outside_assets).unwrap();
+            locator.yaml_path = outside_assets.join("shorebird.yaml");
+            fs::write(&locator.yaml_path, b"sealed YAML").unwrap();
+            let resources_link = framework.join("Resources");
+            fs::remove_file(&resources_link).unwrap();
+            symlink(outside_resources, resources_link).unwrap();
+            assert_eq!(
+                selected_sealed_assets_path(&owner, &locator),
+                Err(IntegrityFailure::PackageIdentityMismatch)
+            );
         }
     }
 }
