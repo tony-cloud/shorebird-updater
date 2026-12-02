@@ -64,6 +64,11 @@ pub struct YamlConfig {
     pub app_id: String,
     pub deployment_trust: Option<String>,
     pub selection_protocol: Option<u32>,
+    pub app_build_id: Option<String>,
+    pub runtime_mode: Option<String>,
+    pub structural_updates: Option<String>,
+    pub native_image_limit: Option<String>,
+    pub embedded_content_key: bool,
     pub full_replacement: Option<String>,
     pub host_abi: Option<String>,
     pub replacement_base_hash: Option<String>,
@@ -105,6 +110,11 @@ impl YamlConfig {
         let mut app_id: Option<String> = None;
         let mut deployment_trust = None;
         let mut selection_protocol = None;
+        let mut app_build_id = None;
+        let mut runtime_mode = None;
+        let mut structural_updates = None;
+        let mut native_image_limit = None;
+        let mut embedded_content_key = false;
         let mut full_replacement = None;
         let mut host_abi = None;
         let mut replacement_base_hash = None;
@@ -139,6 +149,11 @@ impl YamlConfig {
 
             match key {
                 "app_id" => app_id = Some(value.to_string()),
+                "aot_patch_app_build_id" => app_build_id = Some(value.to_owned()),
+                "aot_patch_runtime_mode" => runtime_mode = Some(value.to_owned()),
+                "aot_patch_structural_updates" => structural_updates = Some(value.to_owned()),
+                "native_patch_max_bytes" => native_image_limit = Some(value.to_owned()),
+                "aot_patch_key_hex" => embedded_content_key = true,
                 "deployment_trust" => deployment_trust = Some(unquote(value).to_owned()),
                 "aot_patch_full_replacement" => full_replacement = Some(unquote(value).to_owned()),
                 "aot_patch_host_abi" => host_abi = Some(unquote(value).to_owned()),
@@ -214,7 +229,9 @@ impl YamlConfig {
         let app_id = app_id.ok_or("missing required field: app_id")?;
 
         if patch_response_verification == Some(PatchResponseVerificationMode::Required) {
-            if patch_public_key.as_deref().is_none_or(|key| key.is_empty()) {
+            if selection_protocol != Some(3)
+                && patch_public_key.as_deref().is_none_or(|key| key.is_empty())
+            {
                 return Err(
                     "patch_response_verification: required needs patch_public_key".to_string(),
                 );
@@ -231,6 +248,11 @@ impl YamlConfig {
             app_id,
             deployment_trust,
             selection_protocol,
+            app_build_id,
+            runtime_mode,
+            structural_updates,
+            native_image_limit,
+            embedded_content_key,
             full_replacement,
             host_abi,
             replacement_base_hash,

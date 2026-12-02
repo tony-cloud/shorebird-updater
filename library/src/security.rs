@@ -377,14 +377,37 @@ pub fn admit(policy: &CompiledPolicy, yaml: &YamlConfig) -> Result<Admitted, Sec
         return Err(SecurityError::DevelopmentExceptionsMismatch);
     }
 
-    let key = yaml
-        .patch_public_key
-        .as_deref()
-        .filter(|key| !key.trim().is_empty())
-        .ok_or(SecurityError::MissingTrustRoot)?;
-    let key_id = trust_root_key_id(key)?;
-    if !policy.trust_root_key_ids.is_empty() && !policy.trust_root_key_ids.contains(&key_id) {
-        return Err(SecurityError::UntrustedRoot);
+    if yaml.selection_protocol == Some(3) {
+        if let Some(encoded) = yaml.patch_public_key.as_deref() {
+            let codec = base64::prelude::BASE64_STANDARD;
+            if encoded.len() > 16_384usize.div_ceil(3) * 4 {
+                return Err(SecurityError::InvalidTrustRoot);
+            }
+            let raw = codec
+                .decode(encoded)
+                .map_err(|_| SecurityError::InvalidTrustRoot)?;
+            if raw.is_empty() || raw.len() > 16384 || codec.encode(&raw) != encoded {
+                return Err(SecurityError::InvalidTrustRoot);
+            }
+        }
+        if yaml.patch_verification != Some(PatchVerificationMode::Strict) {
+            return Err(SecurityError::WeakerThanFloor("patch_verification"));
+        }
+        if yaml.patch_response_verification != Some(PatchResponseVerificationMode::Required) {
+            return Err(SecurityError::WeakerThanFloor(
+                "patch_response_verification",
+            ));
+        }
+    } else {
+        let key = yaml
+            .patch_public_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .ok_or(SecurityError::MissingTrustRoot)?;
+        let key_id = trust_root_key_id(key)?;
+        if !policy.trust_root_key_ids.is_empty() && !policy.trust_root_key_ids.contains(&key_id) {
+            return Err(SecurityError::UntrustedRoot);
+        }
     }
     if yaml.patch_verification == Some(PatchVerificationMode::InstallOnly) {
         return Err(SecurityError::WeakerThanFloor("patch_verification"));

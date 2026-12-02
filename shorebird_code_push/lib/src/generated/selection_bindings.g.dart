@@ -6,7 +6,7 @@
 // ignore_for_file: type=lint, unused_import, deprecated_member_use_from_same_package
 import 'dart:ffi' as ffi;
 
-/// Additive installation and protocol-2 selection status bindings.
+/// Additive installation enrollment and selection status bindings.
 class SelectionBindings {
   /// Holds the symbol lookup function.
   final ffi.Pointer<T> Function<T extends ffi.NativeType>(String symbolName)
@@ -21,6 +21,43 @@ class SelectionBindings {
       ffi.Pointer<T> Function<T extends ffi.NativeType>(String symbolName)
           lookup)
       : _lookup = lookup;
+
+  /// Begin deliberate installation enrollment. Returns an owned public JSON
+  /// context freed by shorebird_free_string. This may perform network and disk
+  /// I/O and should be called on a worker thread after successful v3 admission.
+  ffi.Pointer<ffi.Char> shorebird_begin_installation_enrollment_v3() {
+    return _shorebird_begin_installation_enrollment_v3();
+  }
+
+  late final _shorebird_begin_installation_enrollment_v3Ptr =
+      _lookup<ffi.NativeFunction<ffi.Pointer<ffi.Char> Function()>>(
+          'shorebird_begin_installation_enrollment_v3');
+  late final _shorebird_begin_installation_enrollment_v3 =
+      _shorebird_begin_installation_enrollment_v3Ptr
+          .asFunction<ffi.Pointer<ffi.Char> Function()>();
+
+  /// Complete installation enrollment with a receipt from the app's authenticated
+  /// backend. This may perform network and disk I/O on the caller's thread.
+  ///
+  /// # Safety
+  /// The pointer must be null or reference length readable bytes for this call.
+  bool shorebird_complete_installation_enrollment_v3(
+    ffi.Pointer<ffi.Uint8> binding_receipt_json,
+    int length,
+  ) {
+    return _shorebird_complete_installation_enrollment_v3(
+      binding_receipt_json,
+      length,
+    );
+  }
+
+  late final _shorebird_complete_installation_enrollment_v3Ptr = _lookup<
+      ffi.NativeFunction<
+          ffi.Bool Function(ffi.Pointer<ffi.Uint8>,
+              ffi.UintPtr)>>('shorebird_complete_installation_enrollment_v3');
+  late final _shorebird_complete_installation_enrollment_v3 =
+      _shorebird_complete_installation_enrollment_v3Ptr
+          .asFunction<bool Function(ffi.Pointer<ffi.Uint8>, int)>();
 
   /// Free a string returned by shorebird_installation_id or
   /// shorebird_selection_status_json. NULL is accepted.
@@ -41,6 +78,26 @@ class SelectionBindings {
   late final _shorebird_free_status_string = _shorebird_free_status_stringPtr
       .asFunction<void Function(ffi.Pointer<ffi.Char>)>();
 
+  /// Free a string returned by the updater library.
+  ///
+  /// # Safety
+  ///
+  /// If this function is called with a non-null pointer, it must be a pointer
+  /// returned by the updater library.
+  void shorebird_free_string(
+    ffi.Pointer<ffi.Char> c_string,
+  ) {
+    return _shorebird_free_string(
+      c_string,
+    );
+  }
+
+  late final _shorebird_free_stringPtr =
+      _lookup<ffi.NativeFunction<ffi.Void Function(ffi.Pointer<ffi.Char>)>>(
+          'shorebird_free_string');
+  late final _shorebird_free_string = _shorebird_free_stringPtr
+      .asFunction<void Function(ffi.Pointer<ffi.Char>)>();
+
   /// Copy the existing nonsecret installation ID, or NULL on error. This read
   /// never creates/replaces identity and is not an entitlement credential. Free
   /// using shorebird_free_status_string. New Dart probes symbols on old engines.
@@ -54,9 +111,9 @@ class SelectionBindings {
   late final _shorebird_installation_id = _shorebird_installation_idPtr
       .asFunction<ffi.Pointer<ffi.Char> Function()>();
 
-  /// Atomic v2 current/accepted/effective-next status JSON, or NULL for v1/error.
-  /// Epoch/patch values are decimal strings. Running context stays process-pinned;
-  /// greater epoch/different digest requires restart even for identical content.
+  /// Atomic v2 or v3 current/accepted/next status JSON, or NULL for v1/error.
+  /// Generation, epoch and patch values are decimal strings where present.
+  /// Running context stays process-pinned across newer authorization.
   /// Free using shorebird_free_status_string. Existing patch APIs are unchanged.
   ffi.Pointer<ffi.Char> shorebird_selection_status_json() {
     return _shorebird_selection_status_json();

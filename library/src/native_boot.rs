@@ -7,7 +7,7 @@ use crate::{
         UpdaterState,
     },
     config::{self, UpdateConfig},
-    native_cache,
+    native_cache, selection_v3,
 };
 use anyhow::{ensure, Context, Result};
 use std::{
@@ -52,7 +52,12 @@ impl NativeOptions {
     pub(crate) fn encrypted(self, config: &UpdateConfig) -> bool {
         matches!(self.capability, 1 | 2)
             && (config.patch_decryption_key_provider.is_some()
-                || config.patch_decryption_key_provider_v2.is_some())
+                || config.patch_decryption_key_provider_v2.is_some()
+                || (config.selection_protocol == 3
+                    && config
+                        .selection_scope
+                        .as_ref()
+                        .is_some_and(|s| s.runtime_profile == "native-aot")))
     }
 }
 
@@ -65,6 +70,7 @@ pub(crate) struct Initialization {
     callbacks: [usize; 4],
     provider: Option<usize>,
     provider_v2: Option<usize>,
+    protocol: u8,
     options: NativeOptions,
     scope: Option<crate::selection_v2::ReleaseScope>,
     baseline_callbacks: Option<[usize; 4]>,
@@ -90,12 +96,14 @@ pub(crate) fn initialize_with_scope(
     baseline_callbacks: Option<crate::c_api::engine::FileCallbacks>,
 ) -> Result<()> {
     let installed = crate::admission::admit(yaml.as_bytes(), None)?;
+    let protocol = if scope.is_some() { 2 } else { 1 };
     initialize_admitted(
         app,
         callbacks,
         yaml,
         installed,
         options,
+        protocol,
         scope,
         baseline_callbacks,
         true,
@@ -110,15 +118,14 @@ pub(crate) fn initialize_admitted(
     yaml: String,
     installed: crate::admission::InstalledYaml,
     options: NativeOptions,
+    protocol: u8,
     scope: Option<crate::selection_v2::ReleaseScope>,
     baseline_callbacks: Option<crate::c_api::engine::FileCallbacks>,
     checked: bool,
     host_probe: Option<&dyn Fn() -> Option<[u8; 32]>>,
 ) -> Result<()> {
-    installed.require_route(scope.is_some())?;
-    if scope.is_some() {
-        crate::config::require_selection_v2_initialization();
-    }
+    installed.require_protocol(u32::from(protocol))?;
+    crate::config::require_selection_protocol(protocol);
     options.validate()?;
     let identity = Initialization {
         app: app.clone(),
@@ -133,6 +140,7 @@ pub(crate) fn initialize_admitted(
         ],
         provider: crate::encrypted_patch::provider().map(|p| p as usize),
         provider_v2: crate::encrypted_patch::provider_v2().map(|p| p as usize),
+        protocol,
         options,
         scope: scope.clone(),
         baseline_callbacks: baseline_callbacks.map(|c| {
@@ -160,6 +168,7 @@ pub(crate) fn initialize_admitted(
         crate::network::NetworkHooks::default(),
         options,
         checked,
+        protocol,
         scope,
         baseline_callbacks.map(|c| {
             Box::new(crate::c_api::c_file::CFileProvider { file_callbacks: c })
@@ -180,6 +189,9 @@ fn load_state(c: &UpdateConfig) -> Result<UpdaterState> {
 
 struct Selection {
     verified_selection: Option<crate::selection_v2::VerifiedSelection>,
+    v3_selection: Option<Arc<selection_v3::Selection>>,
+    v3_revision: Option<u64>,
+    v3_staged: bool,
     id: u64,
     patch: Option<usize>,
     expected_state: Option<PatchState>,
@@ -194,6 +206,22 @@ struct Selection {
 }
 static SELECTION: Mutex<Option<Selection>> = Mutex::new(None);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_V3_FINAL_USE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(any(shorebird_engine_static, test))]
+fn confirm_final_v3_use(confirm: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_V3_FINAL_USE.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+    confirm()
+}
+
 fn next_id() -> u64 {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     assert_ne!(id, 0, "Native selection ID exhausted");
@@ -203,6 +231,9 @@ impl Selection {
     fn base() -> Self {
         Self {
             verified_selection: None,
+            v3_selection: None,
+            v3_revision: None,
+            v3_staged: false,
             id: next_id(),
             patch: None,
             expected_state: None,
@@ -218,7 +249,12 @@ impl Selection {
     }
     fn base_for_config(config: &UpdateConfig) -> Self {
         let mut base = Self::base();
-        if config.selection_scope.is_some() {
+        if config.selection_protocol == 3 {
+            base.v3_selection = selection_v3::runtime::current(config)
+                .ok()
+                .and_then(|(grant, _)| grant)
+                .map(Arc::new);
+        } else if config.selection_protocol == 2 {
             base.verified_selection = crate::selection_v2::accepted_grant(config)
                 .ok()
                 .map(|(grant, _)| grant);
@@ -228,6 +264,7 @@ impl Selection {
     fn fallback_base(&self) -> Self {
         let mut base = Self::base();
         base.verified_selection = self.verified_selection.clone();
+        base.v3_selection = self.v3_selection.clone();
         base
     }
     fn owned(&self) -> Result<OwnedSource> {
@@ -239,6 +276,24 @@ impl Selection {
             memory: self.memory.clone(),
             size: self.size,
         })
+    }
+
+    fn check_v3_cache_marker(&self, config: &UpdateConfig) -> Result<()> {
+        let number = self.patch.context("No prepared patch")?;
+        let mut state = UpdaterState::load_readonly(
+            &config.storage_dir,
+            &config.download_dir,
+            &config.release_version,
+            config.patch_public_key.as_deref(),
+            config.patch_verification,
+        )?;
+        selection_v3::runtime::setup_state(config, &mut state)?;
+        ensure!(
+            self.expected_state.is_some()
+                && state.lifecycle().read_state(number) == self.expected_state,
+            "Cached source changed"
+        );
+        Ok(())
     }
 }
 pub(crate) struct OwnedSource {
@@ -302,6 +357,16 @@ pub(crate) fn selection_context_json(id: u64) -> Result<Option<String>> {
     let selection = SELECTION.lock().expect("Native selection lock poisoned");
     let source = selection.as_ref().context("No prepared source")?;
     ensure!(source.id == id, "Prepared source token mismatch");
+    if let Some(grant) = &source.v3_selection {
+        if source.patch.is_none() {
+            return Ok(None);
+        }
+        return config::with_config(|config| {
+            selection_v3::runtime::with_authorized(config, grant, source.v3_revision, |_| {
+                Ok(Some(grant.context_json()?))
+            })
+        });
+    }
     if !source.begun {
         config::with_config(|config| {
             crate::selection_v2::with_authority_guard(config, || {
@@ -326,6 +391,12 @@ pub(crate) fn selection_context_json(id: u64) -> Result<Option<String>> {
 fn authorization_current(config: &UpdateConfig, source: &Selection) -> bool {
     if config.selection_scope.is_none() || source.patch.is_none() {
         return true;
+    }
+    if config.selection_protocol == 3 {
+        return source.v3_selection.as_ref().is_some_and(|grant| {
+            selection_v3::runtime::with_authorized(config, grant, source.v3_revision, |_| Ok(()))
+                .is_ok()
+        });
     }
     match (
         &source.verified_selection,
@@ -366,6 +437,13 @@ pub(crate) fn authenticated_patch_source(
     identity: &[u8],
     action: PatchSourceAction,
 ) -> Result<bool> {
+    if let Some(same) = crate::admission::committed_patch(identity) {
+        return Ok(same && !matches!(action, PatchSourceAction::Reject));
+    }
+    let config = config::with_config(|config| Ok(config.clone()))?;
+    if config.selection_protocol == 3 {
+        return authenticated_v3_source(&config, identity, action);
+    }
     let mut selection = SELECTION.lock().expect("Native selection lock poisoned");
     if let Some(same) = crate::admission::committed_patch(identity) {
         return Ok(same && !matches!(action, PatchSourceAction::Reject));
@@ -485,17 +563,199 @@ pub(crate) fn authenticated_patch_source(
     })
 }
 
+#[cfg(any(shorebird_engine_static, test))]
+fn source_matches_v3(source: &Selection, token: u64, digest: &[u8]) -> bool {
+    if source.id != token || source.patch.is_none() {
+        return false;
+    }
+    let Some(grant) = &source.v3_selection else {
+        return false;
+    };
+    if grant.native() {
+        digest.is_empty() && (source.file.is_some() || source.memory.is_some())
+    } else {
+        digest.len() == 32
+            && source.path.is_some()
+            && grant
+                .artifact_hash()
+                .is_ok_and(|h| h == hex::encode(digest))
+    }
+}
+
+#[cfg(any(shorebird_engine_static, test))]
+fn authenticated_v3_source(
+    config: &UpdateConfig,
+    identity: &[u8],
+    action: PatchSourceAction,
+) -> Result<bool> {
+    let [b'S', rest @ ..] = identity else {
+        return Ok(false);
+    };
+    if rest.len() < 8 {
+        return Ok(false);
+    }
+    let (token, digest) = rest.split_at(8);
+    let token = u64::from_be_bytes(token.try_into()?);
+    let (approved, revision) = {
+        let selection = SELECTION.lock().expect("Native selection lock poisoned");
+        let Some(source) = selection
+            .as_ref()
+            .filter(|s| source_matches_v3(s, token, digest))
+        else {
+            return Ok(false);
+        };
+        (
+            source
+                .v3_selection
+                .as_ref()
+                .expect("Verified source")
+                .clone(),
+            source.v3_revision,
+        )
+    };
+    // The platform may be locked or the alias may disappear. No state
+    // or authority lock spans this provider call.
+    if selection_v3::runtime::authorize_point(config, &approved).ok() != revision {
+        return Ok(false);
+    }
+    let mut selection = SELECTION.lock().expect("Native selection lock poisoned");
+    if let Some(same) = crate::admission::committed_patch(identity) {
+        return Ok(same && !matches!(action, PatchSourceAction::Reject));
+    }
+    let Some(source) = selection
+        .as_mut()
+        .filter(|s| source_matches_v3(s, token, digest))
+    else {
+        return Ok(false);
+    };
+    let number = source.patch.expect("Verified source number");
+    config::with_config(|config| {
+        if config::launch_deferred() {
+            return Ok(false);
+        }
+        selection_v3::runtime::with_authorized(config, &approved, revision, |confirm| {
+            let mut state = crate::updater::load_state_unselected(config)?;
+            if state.lifecycle().read_state(number) != source.expected_state {
+                return Ok(false);
+            }
+            match action {
+                PatchSourceAction::Validate => {
+                    crate::admission::staged_patch(identity, false, confirm)
+                }
+                PatchSourceAction::Reject => crate::admission::staged_patch(identity, true, || {
+                    confirm()?;
+                    state.record_boot_failure_for_patch(number)
+                }),
+                PatchSourceAction::Commit => {
+                    crate::admission::freeze_source(false, identity, false, || {
+                        state
+                            .lifecycle_mut()
+                            .select_authorized_target(Some(number))?;
+                        state.record_boot_start_for_patch(number)?;
+                        if let Err(error) = confirm_final_v3_use(confirm) {
+                            state.lifecycle_mut().abort_boot_retryable(number)?;
+                            return Err(error);
+                        }
+                        state.set_running_patch(Some(number));
+                        config::begin_launch();
+                        source.begun = true;
+                        Ok(())
+                    })
+                }
+            }
+        })
+    })
+}
+
+#[cfg(any(shorebird_engine_static, test))]
+pub(crate) fn resolve_interpreter_key_v3(
+    token: u64,
+    digest: &[u8; 32],
+    key_id: &str,
+    output: &mut [u8; 32],
+) -> Result<()> {
+    let config = config::with_config(|config| Ok(config.clone()))?;
+    let staged = |source: &&Selection| {
+        source.id == token && source.v3_staged && source.path.is_some() && source.patch.is_some()
+    };
+    let approved = {
+        let selection = SELECTION.lock().expect("Native selection lock poisoned");
+        selection
+            .as_ref()
+            .filter(staged)
+            .and_then(|s| s.v3_selection.clone())
+            .filter(|grant| grant.matches_artifact(digest, key_id))
+            .context("Interpreter key does not match a staged source")?
+    };
+    let result = (|| -> Result<()> {
+        let key = selection_v3::runtime::resolve_interpreter(&config, &approved, || {
+            let selection = SELECTION.lock().expect("Native selection lock poisoned");
+            let source = selection
+                .as_ref()
+                .filter(staged)
+                .context("Interpreter staging changed during key resolution")?;
+            config::with_config(|config| {
+                ensure!(!config::launch_deferred(), "Interpreter launch is deferred");
+                source.check_v3_cache_marker(config)?;
+                source
+                    .v3_revision
+                    .context("Staged binding revision missing")
+            })
+        })?;
+        let selection = SELECTION.lock().expect("Native selection lock poisoned");
+        let source = selection
+            .as_ref()
+            .filter(staged)
+            .context("Interpreter staging changed during key resolution")?;
+        config::with_config(|config| {
+            ensure!(!config::launch_deferred(), "Interpreter launch is deferred");
+            selection_v3::runtime::with_authorized(
+                config,
+                &approved,
+                source.v3_revision,
+                |confirm| {
+                    source.check_v3_cache_marker(config)?;
+                    crate::admission::guarded(|| {
+                        confirm_final_v3_use(confirm)?;
+                        output.copy_from_slice(&key.0);
+                        Ok(())
+                    })?
+                },
+            )
+        })
+    })();
+    if result.is_err() {
+        let mut selection = SELECTION.lock().expect("Native selection lock poisoned");
+        if let Some(source) = selection.as_mut().filter(|s| s.id == token) {
+            source.v3_staged = false;
+        }
+    }
+    result
+}
+
 /// Clone an already authenticated image for a caller-owned lease.
 pub(crate) fn acquire_memory(id: u64) -> Option<Arc<native_cache::VerifiedMemory>> {
     let selection = SELECTION.lock().expect("Native selection lock poisoned");
-    crate::admission::guarded(|| {
-        selection
-            .as_ref()
-            .filter(|s| s.id == id)
-            .and_then(|s| s.memory.clone())
-    })
-    .ok()
-    .flatten()
+    let source = selection.as_ref().filter(|s| s.id == id)?;
+    if let Some(grant) = source
+        .v3_selection
+        .as_ref()
+        .filter(|g| !(source.begun && g.native()))
+    {
+        return config::with_config(|config| {
+            selection_v3::runtime::with_authorized(config, grant, source.v3_revision, |confirm| {
+                crate::admission::guarded(|| {
+                    confirm()?;
+                    Ok(source.memory.clone())
+                })?
+            })
+        })
+        .ok()
+        .flatten();
+    }
+    crate::admission::guarded(|| source.memory.clone())
+        .ok()
+        .flatten()
 }
 
 fn diagnostic(
@@ -531,10 +791,7 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
     {
         let mut selection = SELECTION.lock().expect("Native selection lock poisoned");
         if selection.is_some() {
-            return config::with_config(|_| {
-                ensure!(!config::launch_deferred(), "Interpreter launch is deferred");
-                export_source(&mut selection)
-            });
+            return export_current_source(&mut selection);
         }
     }
     let config = config::with_config(|c| Ok(c.clone()))?;
@@ -542,11 +799,11 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
         {
             let mut selection = SELECTION.lock().expect("Native selection lock poisoned");
             if selection.is_some() {
-                return config::with_config(|_| {
-                    ensure!(!config::launch_deferred(), "Interpreter launch is deferred");
-                    export_source(&mut selection)
-                });
+                return export_current_source(&mut selection);
             }
+        }
+        if config.selection_protocol == 3 {
+            return prepare_v3(&config);
         }
         // Do not retain the selection/config mutex across the application key
         // callback. The operation lock serializes expensive materialization;
@@ -650,6 +907,9 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
                     };
                     Ok(Selection {
                         verified_selection,
+                        v3_selection: None,
+                        v3_revision: None,
+                        v3_staged: false,
                         id: next_id(),
                         patch: Some(number),
                         expected_state: state.clone(),
@@ -674,6 +934,9 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
                     })?;
                     Ok(Selection {
                         verified_selection,
+                        v3_selection: None,
+                        v3_revision: None,
+                        v3_staged: false,
                         id: next_id(),
                         patch: Some(number),
                         expected_state: state.clone(),
@@ -777,11 +1040,120 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
     }
 }
 
+fn prepare_v3(config: &UpdateConfig) -> Result<OwnedSource> {
+    let candidate = (|| -> Result<Selection> {
+        config::with_config(|config| {
+            selection_v3::runtime::with_boot_bookkeeping(config, || {
+                crate::updater::handle_prior_boot_failure_for_config(config)
+            })
+        })?;
+        let (grant, now) = selection_v3::runtime::current(config)?;
+        let grant = grant.context("No accepted v3 grant")?;
+        ensure!(grant.status(now)? == "patch", "No usable v3 patch");
+        let number = grant.patch_number().context("No approved patch")?;
+        let state = config::with_config(crate::updater::load_state_unselected)?;
+        ensure!(
+            selection_v3::runtime::content_ready(&grant, &state, number)?,
+            "Approved artifact unavailable"
+        );
+        let path = state.lifecycle().installed_artifact_path(number);
+        let mut source = Selection::base();
+        source.patch = Some(number);
+        source.expected_state = state.lifecycle().read_state(number);
+        source.v3_revision = Some(selection_v3::runtime::authorize_point(config, &grant)?);
+        if grant.native() {
+            let image = selection_v3::runtime::materialize_native(config, &grant, &path)?;
+            match image {
+                native_cache::NativeImage::Sealed(file) => {
+                    source.size = file.metadata()?.len();
+                    source.file = Some(file);
+                }
+                native_cache::NativeImage::Memory(memory) => {
+                    source.size = memory.bytes().len() as u64;
+                    source.memory = Some(Arc::new(memory));
+                }
+            }
+        } else {
+            selection_v3::runtime::verify_interpreter(&grant, &path)?;
+            source.path = Some(path);
+        }
+        source.v3_selection = Some(Arc::new(grant));
+        Ok(source)
+    })();
+    let mut selection = SELECTION.lock().expect("Native selection lock poisoned");
+    if selection.is_some() {
+        return export_current_source(&mut selection);
+    }
+    if let Ok(candidate) = candidate {
+        let grant = candidate
+            .v3_selection
+            .as_ref()
+            .expect("Verified source")
+            .clone();
+        let accepted = config::with_config(|config| {
+            selection_v3::runtime::with_authorized(
+                config,
+                &grant,
+                candidate.v3_revision,
+                |confirm| {
+                    let state = crate::updater::load_state_unselected(config)?;
+                    let number = candidate.patch.expect("Verified source");
+                    ensure!(
+                        state.lifecycle().read_state(number) == candidate.expected_state,
+                        "Cached source changed"
+                    );
+                    crate::admission::guarded(|| {
+                        confirm()?;
+                        *selection = Some(candidate);
+                        Ok(())
+                    })?
+                },
+            )
+        });
+        if accepted.is_ok() {
+            return export_current_source(&mut selection);
+        }
+    }
+    crate::admission::grant()?;
+    *selection = Some(Selection::base_for_config(config));
+    export_source(&mut selection)
+}
+
+fn export_current_source(selection: &mut Option<Selection>) -> Result<OwnedSource> {
+    config::with_config(|config| {
+        ensure!(!config::launch_deferred(), "Interpreter launch is deferred");
+        let source = selection.as_ref().context("No prepared source")?;
+        if !source.begun && source.patch.is_some() {
+            if let Some(grant) = source.v3_selection.clone() {
+                let revision = source.v3_revision;
+                let fallback = source.fallback_base();
+                match selection_v3::runtime::with_authorized(config, &grant, revision, |confirm| {
+                    export_source_checked(selection, confirm)
+                }) {
+                    Ok(source) => return Ok(source),
+                    Err(_) => *selection = Some(fallback),
+                }
+            }
+        }
+        export_source(selection)
+    })
+}
+
 fn export_source(selection: &mut Option<Selection>) -> Result<OwnedSource> {
+    export_source_checked(selection, &mut || Ok(()))
+}
+
+fn export_source_checked(
+    selection: &mut Option<Selection>,
+    confirm: &mut dyn FnMut() -> Result<()>,
+) -> Result<OwnedSource> {
     crate::admission::guarded(|| {
         let source = selection.as_ref().context("Missing process selection")?;
         match source.owned() {
-            Ok(owned) => Ok(owned),
+            Ok(owned) => {
+                confirm()?;
+                Ok(owned)
+            }
             Err(error) if !source.begun => {
                 shorebird_error!(
                     "Could not duplicate native boot source; freezing BASE: {:#}",
@@ -800,6 +1172,37 @@ pub(crate) fn begin(id: u64) -> Result<bool> {
     let source = selection.as_mut().context("No prepared source")?;
     if source.id != id {
         return Ok(false);
+    }
+    if source.begun
+        && source
+            .v3_selection
+            .as_ref()
+            .is_some_and(|grant| grant.native())
+    {
+        return crate::admission::guarded(|| true);
+    }
+    if let Some(grant) = source
+        .v3_selection
+        .clone()
+        .filter(|_| source.patch.is_some())
+    {
+        source.v3_staged = false;
+        let valid = config::with_config(|config| {
+            ensure!(!config::launch_deferred(), "Interpreter launch is deferred");
+            selection_v3::runtime::with_authorized(config, &grant, source.v3_revision, |confirm| {
+                source.check_v3_cache_marker(config)?;
+                crate::admission::guarded(|| {
+                    confirm()?;
+                    source.v3_staged = true;
+                    Ok(())
+                })?
+            })
+        })
+        .is_ok();
+        if !valid && !source.begun {
+            *selection = Some(source.fallback_base());
+        }
+        return Ok(valid);
     }
     if source.begun {
         return config::with_config(|_| {
@@ -851,6 +1254,48 @@ pub(crate) fn abort(id: u64, failure: u32) -> Result<bool> {
     let number = source.patch;
     let expected_state = source.expected_state.clone();
     let fallback = source.fallback_base();
+    if let Some(grant) = source.v3_selection.clone().filter(|_| number.is_some()) {
+        let number = number.expect("Prepared patch");
+        if source.begun {
+            if failure != 1 {
+                return Ok(false);
+            }
+            return config::with_config(|config| {
+                selection_v3::runtime::with_boot_bookkeeping(config, || {
+                    let mut state = crate::updater::load_state_unselected(config)?;
+                    if state.lifecycle().pointers().currently_booting_patch != Some(number)
+                        || state.lifecycle().read_state(number) != expected_state
+                    {
+                        return Ok(false);
+                    }
+                    crate::admission::guarded(|| {
+                        state.record_boot_failure_for_patch(number)?;
+                        source_failure_event(config, &mut state, number)?;
+                        Ok(true)
+                    })?
+                })
+            });
+        }
+        let revision = source.v3_revision;
+        // Freeze the process fallback even if the grant is stale. Keep the
+        // cache when the loader deferred or the authority changed.
+        crate::admission::guarded(|| *selection = Some(fallback))?;
+        if failure == 1 {
+            config::with_config(|config| {
+                selection_v3::runtime::with_authorized(config, &grant, revision, |confirm| {
+                    let mut state = crate::updater::load_state_unselected(config)?;
+                    if state.lifecycle().read_state(number) == expected_state {
+                        crate::admission::guarded(|| {
+                            confirm()?;
+                            state.record_boot_failure_for_patch(number)
+                        })??;
+                    }
+                    Ok(())
+                })
+            })?;
+        }
+        return Ok(true);
+    }
     config::with_config(|config| {
         crate::selection_v2::with_authority_guard(config, || {
             let current_authority =
@@ -913,6 +1358,22 @@ pub(crate) fn abort(id: u64, failure: u32) -> Result<bool> {
             })?
         })
     })
+}
+
+fn source_failure_event(
+    config: &UpdateConfig,
+    state: &mut UpdaterState,
+    number: usize,
+) -> Result<()> {
+    let mut event = crate::updater::update_failure_event(
+        config,
+        state.client_id(),
+        "boot",
+        number,
+        &anyhow::anyhow!("Authenticated source failed to launch"),
+    );
+    event.identifier = crate::events::EventType::PatchInstallFailure;
+    state.queue_event(event)
 }
 
 /// Serialize success bookkeeping against begin/abort. Some(None) is an
@@ -1101,6 +1562,14 @@ pub(crate) fn selection_status_json() -> Result<Option<String>> {
     config::with_config(|config| {
         if config.selection_scope.is_none() {
             return Ok(None);
+        }
+        if config.selection_protocol == 3 {
+            let current = selected.as_ref().filter(|s| s.begun || s.patch.is_none());
+            return Ok(Some(selection_v3::runtime::status_json(
+                config,
+                current.and_then(|s| s.v3_selection.as_deref()),
+                current.and_then(|s| s.patch),
+            )?));
         }
         crate::selection_v2::with_authority_guard(config, || {
             let state = crate::cache::UpdaterState::load_readonly(

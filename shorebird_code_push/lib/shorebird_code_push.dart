@@ -4,6 +4,7 @@ export 'src/shorebird_updater.dart'
     show
         Patch,
         ReadPatchException,
+        ShorebirdInstallationEnrollment,
         ShorebirdUpdater,
         UpdateException,
         UpdateFailureReason,

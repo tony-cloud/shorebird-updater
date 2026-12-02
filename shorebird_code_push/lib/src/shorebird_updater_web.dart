@@ -25,6 +25,15 @@ class ShorebirdUpdaterImpl implements ShorebirdUpdater {
   @override
   Future<VariantSelectionStatus?> readSelectionStatus() async => null;
 
+  /// Installation enrollment requires a native updater.
+  Future<String?> beginInstallationEnrollment() async => null;
+
+  /// Installation enrollment requires a native updater.
+  Future<bool> completeInstallationEnrollment(
+    String bindingReceiptJson,
+  ) async =>
+      false;
+
   @override
   Future<void> setDeviceIdOverride(String deviceId) async {}
 

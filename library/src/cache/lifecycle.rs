@@ -243,6 +243,12 @@ impl PatchLifecycle {
         Ok(())
     }
 
+    /// A protocol-3 read projects the journal's effective target without
+    /// rewriting breadcrumbs that another process may have just committed.
+    pub(crate) fn project_authorized_target(&mut self, target: Option<usize>) {
+        self.pointers.next_boot_patch = target;
+    }
+
     pub fn pointers(&self) -> &ReleasePointers {
         &self.pointers
     }

@@ -80,9 +80,9 @@ SHOREBIRD_EXPORT uintptr_t shorebird_next_boot_patch_number(void);
 SHOREBIRD_EXPORT char *shorebird_installation_id(void);
 
 /**
- * Atomic v2 current/accepted/effective-next status JSON, or NULL for v1/error.
- * Epoch/patch values are decimal strings. Running context stays process-pinned;
- * greater epoch/different digest requires restart even for identical content.
+ * Atomic v2 or v3 current/accepted/next status JSON, or NULL for v1/error.
+ * Generation, epoch and patch values are decimal strings where present.
+ * Running context stays process-pinned across newer authorization.
  * Free using shorebird_free_status_string. Existing patch APIs are unchanged.
  */
 SHOREBIRD_EXPORT char *shorebird_selection_status_json(void);

@@ -34,6 +34,27 @@ void main() {
       updater = _MockUpdater();
     });
 
+    test('public enrollment forwards to the available updater', () async {
+      when(updater.currentPatchNumber).thenReturn(0);
+      when(updater.beginInstallationEnrollment)
+          .thenReturn('{"public_key":"fixture"}');
+      when(
+        () =>
+            updater.completeInstallationEnrollment('{"binding_revision":"1"}'),
+      ).thenReturn(true);
+      final ShorebirdUpdater appUpdater =
+          ShorebirdUpdaterImpl(updater: updater, run: run);
+      expect(
+        await appUpdater.beginInstallationEnrollment(),
+        '{"public_key":"fixture"}',
+      );
+      expect(
+        await appUpdater
+            .completeInstallationEnrollment('{"binding_revision":"1"}'),
+        isTrue,
+      );
+    });
+
     group('isAvailable', () {
       group('when updater is available', () {
         setUp(() {

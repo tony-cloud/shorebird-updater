@@ -136,7 +136,7 @@ abstract class ShorebirdUpdater {
   /// Atomically reads current, accepted and effective next-launch variant
   /// state.
   /// Returns null for v1 releases, older engines or unavailable updaters.
-  /// Epoch changes can require restart with identical content.
+  /// Authority and epoch changes can require restart with identical content.
   Future<VariantSelectionStatus?> readSelectionStatus();
 
   /// Overrides the generated random per-install device id used in patch
@@ -146,8 +146,8 @@ abstract class ShorebirdUpdater {
   /// The updater persists the override in its local state after a successful
   /// call. The value should be stable for this installation/account and must
   /// not contain sensitive secrets; it is sent to the update server as
-  /// `client_id`. V2 installations keep their generated identity
-  /// immutable and reject overrides. Read [readInstallationId] for assignment.
+  /// `client_id`. Protocol-2 and protocol-3 installations keep their generated
+  /// identity immutable. Read [readInstallationId] for assignment.
   Future<void> setDeviceIdOverride(String deviceId);
 
   /// Checks for an available patch on [track] (or [UpdateTrack.stable] if no
@@ -211,6 +211,31 @@ abstract class ShorebirdUpdater {
   /// * [checkForUpdate], which should be called to check if an update is
   ///   available before calling this method.
   Future<void> update({UpdateTrack? track});
+}
+
+/// Deliberate installation enrollment for protocol-3 Shorebird releases.
+extension ShorebirdInstallationEnrollment on ShorebirdUpdater {
+  /// Begin enrollment and return public JSON for the app's authenticated
+  /// account backend. That backend approves the exact installation key.
+  ///
+  /// Returns null if enrollment is unavailable or refused. This operation may
+  /// create an installation signing key, so call it from the enrollment flow.
+  Future<String?> beginInstallationEnrollment() {
+    final updater = this;
+    return updater is ShorebirdUpdaterImpl
+        ? updater.beginInstallationEnrollment()
+        : Future<String?>.value();
+  }
+
+  /// Complete enrollment with the JSON binding receipt returned by the
+  /// account backend. The updater verifies the receipt and proves possession
+  /// to the admitted update service. Returns false when unavailable or refused.
+  Future<bool> completeInstallationEnrollment(String bindingReceiptJson) {
+    final updater = this;
+    return updater is ShorebirdUpdaterImpl
+        ? updater.completeInstallationEnrollment(bindingReceiptJson)
+        : Future<bool>.value(false);
+  }
 }
 
 /// A track to check for updates on.

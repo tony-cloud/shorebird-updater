@@ -37,6 +37,27 @@ typedef struct ShorebirdMacOSResourceLocator {
 extern "C" {
 #endif // __cplusplus
 
+/**
+ * Inspect accepted provider registration without invoking the host.
+ */
+SHOREBIRD_PRIVATE bool shorebird_has_installation_key_provider_v3(void);
+
+/**
+ * Resolve an interpreter key for the exact mapped artifact of a prepared token.
+ *
+ * # Safety
+ * Non-null inputs must point to the indicated readable bytes. A non-null
+ * output with capacity 32 must point to a separate writable 32-byte buffer.
+ */
+SHOREBIRD_PRIVATE
+bool shorebird_resolve_interpreter_key_v3(uint64_t selection_id,
+                                          const uint8_t *artifact_sha256,
+                                          uintptr_t digest_length,
+                                          const uint8_t *key_id,
+                                          uintptr_t key_id_length,
+                                          uint8_t *out,
+                                          uintptr_t capacity);
+
 SHOREBIRD_PRIVATE enum ShorebirdAdmissionResult shorebird_last_admission_result(void);
 
 SHOREBIRD_PRIVATE const char *shorebird_last_admission_status(void);
@@ -105,6 +126,20 @@ bool shorebird_init_with_host(const AppParameters *parameters,
                               int32_t (*establish)(void*, uint8_t*),
                               void *context,
                               const struct ShorebirdMacOSResourceLocator *locator);
+
+/**
+ * Uses the protocol-3 signed package and the attempt-local host probe.
+ */
+SHOREBIRD_PRIVATE
+bool shorebird_init_selection_v3_with_host(const AppParameters *parameters,
+                                           FileCallbacks base_callbacks,
+                                           const char *compiled_yaml,
+                                           const ShorebirdEngineOptions *options,
+                                           const char *scope,
+                                           FileCallbacks release_baseline_callbacks,
+                                           int32_t (*establish)(void*, uint8_t*),
+                                           void *context,
+                                           const struct ShorebirdMacOSResourceLocator *locator);
 
 #ifdef __cplusplus
 }  // extern "C"

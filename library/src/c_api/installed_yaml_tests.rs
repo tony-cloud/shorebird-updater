@@ -204,13 +204,13 @@ fn init_host_result(
         native_source_capability: if route == 3 && cfg!(target_os = "windows") {
             2
         } else if route == 3 && cfg!(any(target_os = "android", target_os = "linux"))
-            || route == 2 && cfg!(target_os = "linux")
+            || matches!(route, 2 | 4) && cfg!(target_os = "linux")
         {
             1
         } else {
             0
         },
-        max_native_image_bytes: if matches!(route, 2 | 3) {
+        max_native_image_bytes: if matches!(route, 2 | 3 | 4) {
             1024 * 1024
         } else {
             0
@@ -227,7 +227,12 @@ fn init_host_result(
             1
         }
         return with_test_locator(raw, |locator| unsafe {
-            shorebird_init_with_host(
+            let initialize = if route == 4 {
+                shorebird_init_selection_v3_with_host
+            } else {
+                shorebird_init_with_host
+            };
+            initialize(
                 &params,
                 files,
                 raw,
@@ -244,6 +249,7 @@ fn init_host_result(
         0 => shorebird_init(&params, files, raw),
         1 | 3 => unsafe { shorebird_init_with_options(&params, files, raw, &options) },
         2 => unsafe { shorebird_init_selection_v2(&params, files, raw, &options, scope, files) },
+        4 => unsafe { shorebird_init_selection_v3(&params, files, raw, &options, scope, files) },
         _ => unreachable!(),
     }
 }
@@ -1550,5 +1556,172 @@ fn mac_different_verified_owner_cannot_replace_the_published_locator() {
         raw.as_ptr(),
         std::ptr::null()
     ));
+    crate::testing_reset_config();
+}
+
+#[test]
+#[serial]
+fn signed_v3_raw_policy_precedes_scope_and_lower_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = v3_yaml();
+    let bad = CString::new(
+        good.to_str()
+            .unwrap()
+            .replace("selection_protocol: 3", "selection_protocol: 1"),
+    )
+    .unwrap();
+    for route in [0, 1, 2, 4] {
+        reset();
+        assert!(!init(dir.path(), route, good.as_ptr(), std::ptr::null()));
+        assert_eq!(status(), "configuration_refused");
+        assert!(shorebird_admission_open());
+        assert!(!shorebird_dynamic_operation_allowed());
+        assert_eq!(BASE_OPENS.load(Ordering::SeqCst), 0);
+        assert_eq!(KEYS.load(Ordering::SeqCst), 0);
+        assert!(!init(dir.path(), route, bad.as_ptr(), std::ptr::null()));
+        assert_eq!(status(), "config_digest_mismatch");
+        assert!(!init(dir.path(), 4, good.as_ptr(), scope().as_ptr()));
+        assert_eq!(status(), "config_digest_mismatch");
+    }
+    crate::testing_reset_config();
+}
+
+fn v3_yaml() -> CString {
+    v3_yaml_for_service("https://updates.example.com", None)
+}
+
+fn v3_yaml_for_service(base_url: &str, service_ca: Option<&str>) -> CString {
+    use crate::integrity::{
+        tests::{token, SEED},
+        MANIFEST_KEY,
+    };
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let mut config = hardened_yaml_text()
+        .replace("app_id: app", &format!("app_id: {APP}"))
+        .replace("patch_public_key: AQID\n", "")
+        .replace("https://updates.example.com", base_url);
+    if let Some(service_ca) = service_ca {
+        config.push_str("\nsecurity_development_exceptions: false\n");
+        config.push_str(&format!("update_service_ca_der: {service_ca}"));
+    }
+    if !cfg!(target_os = "linux") {
+        config.push_str(&format!(
+            "\naot_patch_runtime_mode: dart-bytecode-interpreter\naot_patch_base_snapshot_hash: {}",
+            hex::encode(Sha256::digest([]))
+        ));
+    }
+    let signed = signed_yaml(&format!(
+        "{config}\nselection_protocol: 3\naot_patch_app_build_id: \"1\""
+    ));
+    let (prefix, raw) = signed.split_once(MANIFEST_KEY).unwrap();
+    let original = raw.trim().strip_prefix(": ").unwrap();
+    let b64 = original.split('.').nth(1).unwrap();
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(b64).unwrap()).unwrap();
+    manifest.sort_all_objects();
+    CString::new(format!(
+        "{prefix}{MANIFEST_KEY}: {}\n",
+        token(&SEED, &manifest.to_string())
+    ))
+    .unwrap()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[serial]
+fn checked_v3_init_measures_original_and_preserves_base_across_valid_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = v3_yaml();
+    let scope = scope();
+    #[cfg(target_os = "linux")]
+    crate::test_utils::write_fake_apk(dir.path().join("base.apk").to_str().unwrap(), b"base");
+    for weaker in [0, 1, 2] {
+        reset();
+        assert!(!init_admitted(
+            dir.path(),
+            weaker,
+            raw.as_ptr(),
+            scope.as_ptr()
+        ));
+        assert_eq!(status(), "configuration_refused");
+        assert_eq!(BASE_OPENS.load(Ordering::SeqCst), 0);
+        assert!(
+            init_admitted(dir.path(), 4, raw.as_ptr(), scope.as_ptr()),
+            "{}",
+            status()
+        );
+        assert!(shorebird_dynamic_operation_allowed());
+        assert_eq!(
+            crate::config::with_config(|config| {
+                assert!(config.patch_public_key.is_none());
+                assert!(config.selection_package.is_some());
+                Ok(config.selection_protocol)
+            })
+            .unwrap(),
+            3
+        );
+        let selected = crate::native_boot::prepare().unwrap();
+        assert!(selected.patch.is_none());
+        assert!(shorebird_next_boot_patch_path().is_null());
+        assert!(init_admitted(dir.path(), 4, raw.as_ptr(), scope.as_ptr()));
+        assert_eq!(crate::native_boot::prepare().unwrap().id, selected.id);
+        assert!(!init_admitted(
+            dir.path(),
+            weaker,
+            raw.as_ptr(),
+            scope.as_ptr()
+        ));
+        assert_eq!(KEYS.load(Ordering::SeqCst), 0);
+    }
+    crate::testing_reset_config();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[serial]
+fn signed_service_ca_cannot_be_replaced_or_reused_after_p3_refusal() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(target_os = "linux")]
+    crate::test_utils::write_fake_apk(directory.path().join("base.apk").to_str().unwrap(), b"base");
+    reset();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("https://{}/app", listener.local_addr().unwrap());
+    let ca = STANDARD.encode(include_bytes!(
+        "../../testdata/first-party-tls/certificates/update-ca.der"
+    ));
+    let raw = v3_yaml_for_service(&base, Some(&ca));
+    let modified = CString::new(raw.to_str().unwrap().replace(
+        &ca,
+        &STANDARD.encode(include_bytes!(
+            "../../testdata/first-party-tls/certificates/provider-ca.der"
+        )),
+    ))
+    .unwrap();
+    let installed_scope = scope();
+    assert!(
+        init_admitted(directory.path(), 4, raw.as_ptr(), installed_scope.as_ptr()),
+        "{}",
+        status()
+    );
+    assert_eq!(
+        crate::config::with_config(|c| Ok(c.selection_package.as_ref().unwrap().service.origin()))
+            .unwrap(),
+        base.strip_suffix("/app").unwrap()
+    );
+    assert!(!init_admitted(
+        directory.path(),
+        4,
+        modified.as_ptr(),
+        installed_scope.as_ptr()
+    ));
+    assert!(!shorebird_admission_open());
+    assert!(shorebird_begin_installation_enrollment_v3().is_null());
+    assert!(crate::updater::check_for_downloadable_update(None).is_err());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     crate::testing_reset_config();
 }

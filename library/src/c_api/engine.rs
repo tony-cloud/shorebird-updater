@@ -47,6 +47,82 @@ pub type PatchDecryptionKeyProviderV2 = unsafe extern "C" fn(
     written: *mut usize,
 ) -> bool;
 
+/// Process-lifetime installation key store. Callbacks may run on any updater
+/// thread. All input and output buffers are borrowed for the call only.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ShorebirdInstallationKeyProviderV3 {
+    pub abi_version: u32,
+    pub struct_size: libc::size_t,
+    pub user_data: *mut libc::c_void,
+    pub public_point: Option<unsafe extern "C" fn(*mut libc::c_void, bool, *mut u8) -> bool>,
+    pub sign_proof:
+        Option<unsafe extern "C" fn(*mut libc::c_void, *const u8, libc::size_t, *mut u8) -> bool>,
+    pub read_key: Option<unsafe extern "C" fn(*mut libc::c_void, *const c_char, *mut u8) -> bool>,
+    pub write_key:
+        Option<unsafe extern "C" fn(*mut libc::c_void, *const c_char, *const u8) -> bool>,
+    pub delete_key: Option<unsafe extern "C" fn(*mut libc::c_void, *const c_char) -> bool>,
+}
+
+/// Copies the provider table. The callback functions and user_data must
+/// remain available and thread-safe for the entire process lifetime.
+///
+/// # Safety
+/// The pointer must be null or reference an aligned provider header and
+/// readable storage of the specified size.
+#[no_mangle]
+pub unsafe extern "C" fn shorebird_set_installation_key_provider_v3(
+    provider: *const ShorebirdInstallationKeyProviderV3,
+) -> bool {
+    if provider.is_null()
+        || unsafe { (*provider).abi_version } != 3
+        || unsafe { (*provider).struct_size }
+            != std::mem::size_of::<ShorebirdInstallationKeyProviderV3>()
+    {
+        return false;
+    }
+    crate::installation_provider::register(unsafe { provider.read() })
+}
+
+/// Begin deliberate installation enrollment. Returns an owned public JSON
+/// context freed by shorebird_free_string. This may perform network and disk
+/// I/O and should be called on a worker thread after successful v3 admission.
+#[no_mangle]
+pub extern "C" fn shorebird_begin_installation_enrollment_v3() -> *mut c_char {
+    log_on_error(
+        || {
+            let context = crate::selection_v3::provisioning::begin_enrollment()?;
+            crate::admission::guarded(|| allocate_c_string(&context))?
+        },
+        "beginning installation enrollment",
+        std::ptr::null_mut(),
+    )
+}
+
+/// Complete installation enrollment with a receipt from the app's authenticated
+/// backend. This may perform network and disk I/O on the caller's thread.
+///
+/// # Safety
+/// The pointer must be null or reference length readable bytes for this call.
+#[no_mangle]
+pub unsafe extern "C" fn shorebird_complete_installation_enrollment_v3(
+    binding_receipt_json: *const u8,
+    length: usize,
+) -> bool {
+    if binding_receipt_json.is_null() || !(1..=8192).contains(&length) {
+        return false;
+    }
+    let receipt = unsafe { std::slice::from_raw_parts(binding_receipt_json, length) };
+    log_on_error(
+        || {
+            crate::selection_v3::provisioning::complete_enrollment(receipt)?;
+            Ok(true)
+        },
+        "completing installation enrollment",
+        false,
+    )
+}
+
 /// Register before initialization, mutually exclusive with the v1 provider.
 /// Used only for explicitly compiled native-aot protocol-2 releases. Callback
 /// may run on an updater worker and must remain valid for the process lifetime.
@@ -194,13 +270,14 @@ pub extern "C" fn shorebird_init(
     c_file_callbacks: FileCallbacks,
     c_yaml: *const libc::c_char,
 ) -> bool {
-    initialize_call(c_yaml, false, None, |yaml, installed| {
+    initialize_call(c_yaml, 1, None, |yaml, installed| {
         crate::native_boot::initialize_admitted(
             app_config_from_c(c_params)?,
             c_file_callbacks,
             yaml,
             installed,
             crate::native_boot::NativeOptions::default(),
+            1,
             None,
             None,
             false,
@@ -257,6 +334,7 @@ pub(super) fn integrity_status_cstr(code: &str) -> &'static std::ffi::CStr {
         "trust_root_missing" => c"trust_root_missing",
         "trust_malformed" => c"trust_malformed",
         "trust_unverified" => c"trust_unverified",
+        "trust_development" => c"trust_development",
         "trust_rollback" => c"trust_rollback",
         "deployment_trust_missing" => c"deployment_trust_missing",
         "deployment_trust_invalid" => c"deployment_trust_invalid",
@@ -429,7 +507,7 @@ unsafe fn bounded_c_bytes<'a>(ptr: *const c_char, limit: usize) -> Option<&'a [u
 // raw-gate limit and never consult options, scope or previous identity first.
 fn initialize_call(
     compiled_yaml: *const c_char,
-    v2: bool,
+    protocol: u32,
     resource: crate::admission::MacResourceInput,
     run: impl FnOnce(String, crate::admission::InstalledYaml) -> anyhow::Result<()>,
 ) -> bool {
@@ -442,10 +520,7 @@ fn initialize_call(
                 .to_vec()
         };
         let installed = crate::admission::admit_with_resource(&bytes, None, resource)?;
-        if v2 {
-            crate::config::require_selection_v2_initialization();
-        }
-        installed.require_route(v2)?;
+        installed.require_protocol(protocol)?;
         let yaml = String::from_utf8(bytes)?;
         run(yaml, installed)
     })();
@@ -502,13 +577,14 @@ pub unsafe extern "C" fn shorebird_init_with_options(
     compiled_yaml: *const c_char,
     options: *const ShorebirdEngineOptions,
 ) -> bool {
-    initialize_call(compiled_yaml, false, None, |yaml, installed| {
+    initialize_call(compiled_yaml, 1, None, |yaml, installed| {
         crate::native_boot::initialize_admitted(
             app_config_from_c(parameters)?,
             base_callbacks,
             yaml,
             installed,
             unsafe { native_options(options)? },
+            1,
             None,
             None,
             true,
@@ -548,7 +624,35 @@ pub unsafe extern "C" fn shorebird_init_selection_v2(
             base_callbacks,
             compiled_yaml,
             options,
-            true,
+            2,
+            compiled_release_scope_json,
+            release_baseline_callbacks,
+            None,
+            None,
+        )
+    }
+}
+
+/// Selects the protocol-3 route using the admitted package and original baseline.
+///
+/// # Safety
+/// Arguments have the same lifetime and buffer contracts as shorebird_init_selection_v2.
+#[no_mangle]
+pub unsafe extern "C" fn shorebird_init_selection_v3(
+    parameters: *const AppParameters,
+    base_callbacks: FileCallbacks,
+    compiled_yaml: *const c_char,
+    options: *const ShorebirdEngineOptions,
+    compiled_release_scope_json: *const c_char,
+    release_baseline_callbacks: FileCallbacks,
+) -> bool {
+    unsafe {
+        initialize_checked(
+            parameters,
+            base_callbacks,
+            compiled_yaml,
+            options,
+            3,
             compiled_release_scope_json,
             release_baseline_callbacks,
             None,
@@ -563,15 +667,15 @@ pub(super) unsafe fn initialize_checked(
     base_callbacks: FileCallbacks,
     compiled_yaml: *const c_char,
     options: *const ShorebirdEngineOptions,
-    v2: bool,
+    protocol: u32,
     compiled_release_scope_json: *const c_char,
     release_baseline_callbacks: FileCallbacks,
     host_probe: Option<&dyn Fn() -> Option<[u8; 32]>>,
     resource: crate::admission::MacResourceInput,
 ) -> bool {
-    initialize_call(compiled_yaml, v2, resource, |yaml, installed| {
+    initialize_call(compiled_yaml, protocol, resource, |yaml, installed| {
         let options = unsafe { native_options(options)? };
-        let scope = if v2 {
+        let scope = if protocol >= 2 {
             let scope_bytes = unsafe {
                 bounded_c_bytes(compiled_release_scope_json, crate::selection_v2::MAX_JSON)
             };
@@ -599,21 +703,36 @@ pub(super) unsafe fn initialize_checked(
         } else {
             None
         };
+        let app = app_config_from_c(parameters)?;
+        if let Some(package) = &installed.package {
+            anyhow::ensure!(
+                protocol == 3 && package.release["release_version"] == app.release_version,
+                "Installed release does not match the signed build ID"
+            );
+            package.check_scope(
+                scope
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Missing v3 release scope"))?,
+                &installed.parsed,
+                options.max_image_bytes,
+            )?;
+        }
         crate::native_boot::initialize_admitted(
-            app_config_from_c(parameters)?,
+            app,
             base_callbacks,
             yaml,
             installed,
             options,
+            protocol as u8,
             scope,
-            v2.then_some(release_baseline_callbacks),
+            (protocol >= 2).then_some(release_baseline_callbacks),
             true,
             host_probe,
         )
     })
 }
 
-/// Copy verified v2 descriptor/digest for the prepared source token. NULL for
+/// Copy verified selection context for the prepared source token. NULL for
 /// BASE/v1 or error. The engine must validate interpreter envelope flavor,
 /// license, key ID, expiry and original-baseline/runtime constraints against
 /// this context before executing it or releasing a key. Free with
@@ -1014,6 +1133,7 @@ mod native_source_tests {
             F::TrustMalformed(String::new()),
             F::TrustUnverified("x"),
             F::TrustRollback,
+            F::TrustDevelopment,
             F::DeploymentTrustMissing,
             F::DeploymentTrustInvalid,
             F::DeploymentEnrollmentMissing,

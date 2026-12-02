@@ -56,7 +56,7 @@ class Updater {
         selectionBindings.shorebird_installation_id,
       );
 
-  /// Atomic v2 status; null on older engines, v1 or unavailable state.
+  /// Atomic selection status, or null when unavailable.
   VariantSelectionStatus? selectionStatus() {
     final json = _readString(
       'shorebird_selection_status_json',
@@ -67,6 +67,45 @@ class Updater {
         : VariantSelectionStatus.fromJson(
             jsonDecode(json) as Map<String, dynamic>,
           );
+  }
+
+  /// Begin installation enrollment and copy the public context into Dart.
+  String? beginInstallationEnrollment() {
+    if (!supportsSymbol('shorebird_begin_installation_enrollment_v3') ||
+        !supportsSymbol('shorebird_complete_installation_enrollment_v3') ||
+        !supportsSymbol('shorebird_free_string')) {
+      return null;
+    }
+    final pointer =
+        selectionBindings.shorebird_begin_installation_enrollment_v3();
+    if (pointer == nullptr) return null;
+    try {
+      return pointer.cast<Utf8>().toDartString();
+    } finally {
+      selectionBindings.shorebird_free_string(pointer);
+    }
+  }
+
+  /// Complete enrollment using a receipt from the app's account backend.
+  bool completeInstallationEnrollment(String bindingReceiptJson) {
+    const maximumReceiptBytes = 8192;
+    if (!supportsSymbol('shorebird_complete_installation_enrollment_v3') ||
+        bindingReceiptJson.isEmpty ||
+        bindingReceiptJson.length > maximumReceiptBytes) {
+      return false;
+    }
+    final bytes = utf8.encode(bindingReceiptJson);
+    if (bytes.length > maximumReceiptBytes) return false;
+    final receipt = calloc<Uint8>(bytes.length);
+    try {
+      receipt.asTypedList(bytes.length).setAll(0, bytes);
+      return selectionBindings.shorebird_complete_installation_enrollment_v3(
+        receipt,
+        bytes.length,
+      );
+    } finally {
+      calloc.free(receipt);
+    }
   }
 
   /// The currently active patch number.

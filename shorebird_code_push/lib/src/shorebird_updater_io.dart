@@ -68,6 +68,20 @@ class ShorebirdUpdaterImpl implements ShorebirdUpdater {
     return _run(_updater.selectionStatus);
   }
 
+  /// Runs the optional enrollment operation on an updater isolate.
+  Future<String?> beginInstallationEnrollment() async {
+    if (!_isAvailable) return null;
+    return _run(_updater.beginInstallationEnrollment);
+  }
+
+  /// Verifies the receipt and completes enrollment on an updater isolate.
+  Future<bool> completeInstallationEnrollment(String bindingReceiptJson) async {
+    if (!_isAvailable) return false;
+    return _run(
+      () => _updater.completeInstallationEnrollment(bindingReceiptJson),
+    );
+  }
+
   @override
   Future<void> setDeviceIdOverride(String deviceId) async {
     if (!_isAvailable) return;

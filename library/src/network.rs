@@ -77,6 +77,14 @@ impl Default for NetworkHooks {
 }
 
 fn bounded_agent(rule: TransportRule, deadline: Duration) -> ureq::Agent {
+    bounded_agent_with_tls(rule, deadline, None)
+}
+
+fn bounded_agent_with_tls(
+    rule: TransportRule,
+    deadline: Duration,
+    tls: Option<ureq::tls::TlsConfig>,
+) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .https_only(rule == TransportRule::HttpsOnly)
         .max_redirects(0)
@@ -87,6 +95,11 @@ fn bounded_agent(rule: TransportRule, deadline: Duration) -> ureq::Agent {
         config
     } else {
         config.proxy(None)
+    };
+    let config = if let Some(tls) = tls {
+        config.tls_config(tls)
+    } else {
+        config
     };
     config.build().into()
 }
@@ -159,28 +172,62 @@ fn invalid_download(message: &'static str) -> anyhow::Error {
     anyhow::Error::new(UpdateError::BadServerResponse).context(message)
 }
 
+#[derive(Clone, Copy)]
+struct V3Artifact<'a> {
+    service: &'a crate::selection_v3::service_tls::ServiceTrust,
+    native: bool,
+    wire_sha256: &'a str,
+}
+
 fn bounded_artifact_response(
     url: &str,
     resume_from: u64,
     timeout: Duration,
+    v3_artifact: Option<V3Artifact<'_>>,
 ) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
     let policy = crate::security::compiled();
     let rule = policy.transport_rule();
     let started = Instant::now();
     let mut target = url::Url::parse(url).map_err(|_| invalid_download("Invalid artifact URL"))?;
+    let mut private = v3_artifact.is_some_and(|artifact| {
+        artifact
+            .service
+            .authorizes_private_delivery(url, artifact.native, artifact.wire_sha256)
+    });
     for hop in 0..=MAX_ARTIFACT_REDIRECTS {
         validate_artifact_target(&target, &policy)?;
+        if v3_artifact.is_some() {
+            ensure!(
+                target.scheme() == "https" && target.fragment().is_none(),
+                invalid_download("Protocol 3 requires a secure artifact URL")
+            );
+        }
         target.set_fragment(None);
         let remaining = timeout.saturating_sub(started.elapsed());
         ensure!(!remaining.is_zero(), NetworkError::Transport);
         // Build a fresh GET so the previous request's grant stays with its URL.
-        let mut request = bounded_agent(rule, remaining)
+        crate::admission::grant()?;
+        let agent = match v3_artifact {
+            Some(artifact) => {
+                let tls = if private {
+                    artifact.service.private_tls()?
+                } else {
+                    None
+                };
+                bounded_agent_with_tls(TransportRule::HttpsOnly, remaining, tls)
+            }
+            None => bounded_agent(rule, remaining),
+        };
+        let mut request = agent
             .get(target.as_str())
             .header(header::ACCEPT_ENCODING, "identity");
         if resume_from > 0 {
             request = request.header(header::RANGE, format!("bytes={resume_from}-"));
         }
         crate::admission::grant()?;
+        if let Some(artifact) = v3_artifact.filter(|_| private) {
+            artifact.service.check_private_time()?;
+        }
         let response = match request.call() {
             Err(ureq::Error::StatusCode(416)) if resume_from > 0 => {
                 return Err(invalid_download(
@@ -215,6 +262,15 @@ fn bounded_artifact_response(
         target = target
             .join(location)
             .map_err(|_| invalid_download("Invalid artifact redirect destination"))?;
+        private = private
+            && v3_artifact.is_some_and(|artifact| {
+                artifact.service.continues_private_delivery(
+                    location,
+                    &target,
+                    artifact.native,
+                    artifact.wire_sha256,
+                )
+            });
     }
     Err(invalid_download("Too many artifact redirects"))
 }
@@ -258,13 +314,24 @@ fn download_to_path_default(
     limit: u64,
     timeout: Duration,
 ) -> anyhow::Result<DownloadResult> {
+    download_bounded(url, dest, resume_from, limit, timeout, None)
+}
+
+fn download_bounded(
+    url: &str,
+    dest: &Path,
+    resume_from: u64,
+    limit: u64,
+    timeout: Duration,
+    v3_artifact: Option<V3Artifact<'_>>,
+) -> anyhow::Result<DownloadResult> {
     let result = (|| {
         if resume_from > 0 {
             check_prefix(dest, resume_from, limit)?;
         } else {
             discard_download_file(dest)?;
         }
-        let response = bounded_artifact_response(url, resume_from, timeout)?;
+        let response = bounded_artifact_response(url, resume_from, timeout, v3_artifact)?;
         let (offset, content_length) = artifact_length(&response, resume_from, limit)?;
         let mut file = if offset > 0 {
             check_prefix(dest, offset, limit)?;
@@ -1577,4 +1644,177 @@ mod tests {
             landed.assert();
         }
     }
+}
+
+/// A v3 device request can only use the four installed control routes.
+/// Successful responses still need the corresponding signed-content or proof checks.
+pub(crate) enum V3Control {
+    Authority,
+    Check,
+    Challenge,
+    RedeemEnrollment,
+    RedeemKey,
+}
+impl V3Control {
+    fn fields(&self) -> (&'static str, &'static str, &'static str, bool) {
+        match self {
+            Self::Authority => (
+                "update-authority",
+                "authority-request",
+                "authority-response",
+                false,
+            ),
+            Self::Check => ("check", "check-request", "check-response", false),
+            Self::Challenge => (
+                "key-challenges",
+                "challenge-request",
+                "challenge-response",
+                true,
+            ),
+            Self::RedeemEnrollment => (
+                "key-redemptions",
+                "redemption-request",
+                "enrollment-response",
+                true,
+            ),
+            Self::RedeemKey => (
+                "key-redemptions",
+                "redemption-request",
+                "key-response",
+                true,
+            ),
+        }
+    }
+}
+pub(crate) fn v3_control(
+    service: &crate::selection_v3::service_tls::ServiceTrust,
+    operation: V3Control,
+    request: &serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    ensure!(
+        !matches!(operation, V3Control::Check),
+        "Patch checks require separate authority parsing"
+    );
+    let (_, _, response_type, no_store) = operation.fields();
+    let mut body = v3_control_body(service, operation, request)?;
+    let result =
+        crate::selection_v3::device_body(response_type, &body).map_err(anyhow::Error::from);
+    if no_store {
+        crate::encrypted_patch::wipe(&mut body);
+    }
+    result
+}
+
+pub(crate) fn v3_check(
+    service: &crate::selection_v3::service_tls::ServiceTrust,
+    request: &serde_json::Value,
+) -> anyhow::Result<Vec<u8>> {
+    v3_control_body(service, V3Control::Check, request)
+}
+
+fn v3_control_body(
+    service: &crate::selection_v3::service_tls::ServiceTrust,
+    operation: V3Control,
+    request: &serde_json::Value,
+) -> anyhow::Result<Vec<u8>> {
+    use crate::selection_v3::device_body;
+    let (path, request_type, _, no_store) = operation.fields();
+    let bytes = serde_json::to_vec(request)?;
+    device_body(request_type, &bytes)?;
+    crate::admission::grant()?;
+    let uri = service.control_endpoint(path);
+    let agent = bounded_agent_with_tls(
+        TransportRule::HttpsOnly,
+        METADATA_TIMEOUT,
+        service.private_tls()?,
+    );
+    let builder = agent
+        .post(uri.as_str())
+        .header("Content-Type", "application/json")
+        .header("Accept", "application/json");
+    let builder = if no_store {
+        builder.header("Cache-Control", "no-store")
+    } else {
+        builder
+    };
+    crate::admission::grant()?;
+    service.check_private_time()?;
+    let response = builder.send(bytes.as_slice()).map_err(|e| match e {
+        ureq::Error::StatusCode(status) => NetworkError::Server { status },
+        _ => NetworkError::Transport,
+    })?;
+    let status = response.status();
+    ensure!(
+        status.is_success() && status != StatusCode::NO_CONTENT,
+        NetworkError::Server {
+            status: status.as_u16()
+        }
+    );
+    if no_store {
+        ensure!(
+            response
+                .headers()
+                .get_all(header::CACHE_CONTROL)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|s| s.split(','))
+                .any(|v| v.trim().eq_ignore_ascii_case("no-store")),
+            "Provisioning response requires no-store"
+        );
+    }
+    let cap = if no_store { 8192 } else { 256 * 1024 };
+    if let Some(length) = response.headers().get(header::CONTENT_LENGTH) {
+        ensure!(
+            length
+                .to_str()
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .is_some_and(|n| n <= cap),
+            "Invalid control response length"
+        );
+    }
+    let mut body = Vec::new();
+    let read = response
+        .into_body()
+        .as_reader()
+        .take(cap as u64 + 1)
+        .read_to_end(&mut body);
+    if read.is_err() || body.len() > cap {
+        if no_store {
+            crate::encrypted_patch::wipe(&mut body);
+        }
+        ensure!(read.is_ok(), NetworkError::Transport);
+        anyhow::bail!("Control response exceeds its limit");
+    }
+    Ok(body)
+}
+
+pub(crate) fn download_v3(
+    config: &UpdateConfig,
+    selected: &crate::selection_v3::Selection,
+    path: &Path,
+    limit: u64,
+) -> anyhow::Result<DownloadResult> {
+    crate::admission::grant()?;
+    let package = config
+        .selection_package
+        .as_ref()
+        .ok_or_else(|| invalid_download("Missing installed update authority"))?;
+    let delivery = &selected.online.payload["delivery"];
+    let url = delivery["download_url"]
+        .as_str()
+        .ok_or_else(|| invalid_download("Missing approved delivery URL"))?;
+    let wire_sha256 = delivery["wire"]["sha256"]
+        .as_str()
+        .ok_or_else(|| invalid_download("Missing approved delivery hash"))?;
+    if let Some(download) = config.network_hooks.download_to_path_fn {
+        crate::admission::grant()?;
+        return download(url, path, 0);
+    }
+    let artifact = V3Artifact {
+        service: &package.service,
+        native: selected.native(),
+        wire_sha256,
+    };
+    download_bounded(url, path, 0, limit, TRANSFER_TIMEOUT, Some(artifact))
 }

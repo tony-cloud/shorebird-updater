@@ -10,15 +10,19 @@ class VariantSelection {
     required this.variantId,
     required this.licenseType,
     required this.patchNumber,
+    this.generation,
   });
 
-  /// Parses an updater status identity without losing 64-bit epoch precision.
-  factory VariantSelection.fromJson(Map<String, dynamic> json) {
-    final epochText = json['epoch'] as String;
-    final epoch = BigInt.parse(epochText);
-    if (!RegExp(r'^(0|[1-9][0-9]*)$').hasMatch(epochText) ||
-        epoch > BigInt.parse('9223372036854775807')) {
-      throw const FormatException('Invalid selection epoch');
+  /// Parses an updater status identity without losing counter precision.
+  factory VariantSelection.fromJson(
+    Map<String, dynamic> json, {
+    bool requireGeneration = false,
+  }) {
+    final epoch = _counter(json['epoch'], 'epoch');
+    final generation =
+        requireGeneration ? _counter(json['generation'], 'generation') : null;
+    if (generation == BigInt.zero && epoch != BigInt.zero) {
+      throw const FormatException('Missing authority generation');
     }
     final digest = json['digest'] as String?;
     if ((epoch == BigInt.zero) != (digest == null) ||
@@ -31,13 +35,19 @@ class VariantSelection {
       variantId: json['variant_id'] as String,
       licenseType: json['license_type'] as String,
       patchNumber: _patchNumber(json['patch_number']),
+      generation: generation,
     );
   }
 
   /// Accepted epoch, or zero when no authorization is available.
   final BigInt epoch;
 
-  /// Stable descriptor digest, or null with epoch zero.
+  /// Root-authorized generation, zero before a v3 head is learned.
+  ///
+  /// Older protocol-2 engines omit this field.
+  final BigInt? generation;
+
+  /// Stable authorization digest, or null with epoch zero.
   final String? digest;
 
   /// Effective variant for current content, or the accepted grant's variant.
@@ -58,15 +68,22 @@ class VariantActivation {
     required this.licenseType,
     required this.patchNumber,
     required this.reason,
+    this.authorization,
   });
 
   /// Parses an updater activation status.
-  factory VariantActivation.fromJson(Map<String, dynamic> json) =>
+  factory VariantActivation.fromJson(
+    Map<String, dynamic> json, {
+    bool requireGeneration = false,
+  }) =>
       VariantActivation(
         variantId: json['variant_id'] as String,
         licenseType: json['license_type'] as String,
         patchNumber: _patchNumber(json['patch_number']),
         reason: json['reason'] as String,
+        authorization: requireGeneration
+            ? VariantSelection.fromJson(json, requireGeneration: true)
+            : null,
       );
 
   /// Effective next-launch variant, including free when falling back to base.
@@ -79,9 +96,12 @@ class VariantActivation {
   final int? patchNumber;
 
   /// One of ready, selected_base, expired, not_yet_valid,
-  /// content_unavailable, quarantined, or no_authorization.
+  /// content_unavailable, key_unavailable, quarantined, or no_authorization.
   /// Readiness still requires successful key resolution at cold launch.
   final String reason;
+
+  /// Protocol-3 authorization for this next-launch decision.
+  final VariantSelection? authorization;
 }
 
 /// An atomic snapshot of running, accepted and next-launch variant state.
@@ -92,26 +112,45 @@ class VariantSelectionStatus {
     required this.accepted,
     required this.nextBoot,
     required this.restartRequired,
+    this.version = 2,
   });
 
-  /// Parses a protocol-2 status snapshot.
+  /// Parses a protocol-2 or protocol-3 status snapshot.
   factory VariantSelectionStatus.fromJson(Map<String, dynamic> json) {
-    if (json['version'] != 2) {
+    final version = json['version'];
+    if (version is! int || (version != 2 && version != 3)) {
       throw const FormatException('Unsupported selection status version');
     }
+    final v3 = version == 3;
+    final current = VariantSelection.fromJson(
+      json['current'] as Map<String, dynamic>,
+      requireGeneration: v3,
+    );
+    final accepted = VariantSelection.fromJson(
+      json['accepted'] as Map<String, dynamic>,
+      requireGeneration: v3,
+    );
+    final nextBoot = VariantActivation.fromJson(
+      json['next_boot'] as Map<String, dynamic>,
+      requireGeneration: v3,
+    );
+    final reportedRestart = json['restart_required'] as bool;
     return VariantSelectionStatus(
-      current: VariantSelection.fromJson(
-        json['current'] as Map<String, dynamic>,
-      ),
-      accepted: VariantSelection.fromJson(
-        json['accepted'] as Map<String, dynamic>,
-      ),
-      nextBoot: VariantActivation.fromJson(
-        json['next_boot'] as Map<String, dynamic>,
-      ),
-      restartRequired: json['restart_required'] as bool,
+      current: current,
+      accepted: accepted,
+      nextBoot: nextBoot,
+      version: version,
+      restartRequired: v3
+          ? current.generation != accepted.generation ||
+              current.epoch != accepted.epoch ||
+              current.digest != accepted.digest ||
+              current.patchNumber != nextBoot.patchNumber
+          : reportedRestart,
     );
   }
+
+  /// Selection status format version.
+  final int version;
 
   /// Authorization/content frozen for this process, including later engines.
   final VariantSelection current;
@@ -125,6 +164,19 @@ class VariantSelectionStatus {
   /// Whether the process must restart to adopt the accepted authorization or
   /// effective content. Can be true when both content numbers are identical.
   final bool restartRequired;
+}
+
+BigInt _counter(Object? value, String name) {
+  if (value is! String ||
+      value.length > 19 ||
+      !RegExp(r'^(0|[1-9][0-9]*)$').hasMatch(value)) {
+    throw FormatException('Invalid selection $name');
+  }
+  final number = BigInt.parse(value);
+  if (number > BigInt.parse('9223372036854775807')) {
+    throw FormatException('Invalid selection $name');
+  }
+  return number;
 }
 
 int? _patchNumber(Object? value) {

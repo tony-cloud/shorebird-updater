@@ -248,6 +248,7 @@ pub(crate) fn source_committed() -> bool {
 
 pub(crate) struct InstalledYaml {
     pub mac_resource: Option<MacPolicyResource>,
+    pub package: Option<std::sync::Arc<crate::selection_v3::installed::Package>>,
     pub parsed: YamlConfig,
     pub options: security::Admitted,
     hardened: bool,
@@ -255,22 +256,24 @@ pub(crate) struct InstalledYaml {
 
 impl InstalledYaml {
     pub fn require_route(&self, v2: bool) -> Result<()> {
-        if self.hardened {
-            let declared_v2 = self.parsed.selection_protocol == Some(2);
-            if declared_v2 {
-                crate::config::require_selection_v2_initialization();
+        self.require_protocol(if v2 { 2 } else { 1 })
+    }
+
+    pub fn require_protocol(&self, protocol: u32) -> Result<()> {
+        if self.hardened || protocol == 3 || self.parsed.selection_protocol == Some(3) {
+            let declared = self.parsed.selection_protocol.unwrap_or(1);
+            if declared >= 2 {
+                crate::config::require_selection_protocol(declared as u8);
             }
             ensure!(
-                v2 == declared_v2,
+                protocol == declared && (protocol != 3 || self.hardened),
                 "Initializer does not match signed selection protocol"
             );
         }
-        if !v2 {
-            ensure!(
-                !crate::config::selection_v2_required(),
-                "V2 initialization is required"
-            );
-        }
+        ensure!(
+            protocol >= u32::from(crate::config::selection_protocol_floor()),
+            "Checked selection initialization is required"
+        );
         Ok(())
     }
 }
@@ -417,11 +420,23 @@ fn authenticate(policy: &security::CompiledPolicy, bytes: &[u8]) -> Result<Insta
     };
     let parsed = YamlConfig::from_yaml(text).map_err(anyhow::Error::msg)?;
     let options = security::admit(policy, &parsed)?;
+    if !policy.is_hardened() || parsed.selection_protocol != Some(3) {
+        crate::selection_v3::service_tls::reject_other_protocol_ca(text)?;
+    }
+    let mut package = None;
     if let Some((manifest, source)) = manifest {
         ensure!(
-            matches!(parsed.selection_protocol, None | Some(1 | 2)),
+            matches!(parsed.selection_protocol, None | Some(1 | 2 | 3)),
             "Invalid signed selection protocol"
         );
+        if parsed.selection_protocol == Some(3) {
+            let build = crate::selection_v3::verify_installed_policy(&parsed, text)?;
+            package = Some(std::sync::Arc::new(
+                crate::selection_v3::installed::Package::admitted(
+                    policy, &manifest, &source, &parsed, build, text,
+                )?,
+            ));
+        }
         integrity::check_deployment(
             policy,
             &source,
@@ -431,6 +446,7 @@ fn authenticate(policy: &security::CompiledPolicy, bytes: &[u8]) -> Result<Insta
     }
     Ok(InstalledYaml {
         mac_resource: None,
+        package,
         parsed,
         options,
         hardened: policy.is_hardened(),

@@ -7,8 +7,8 @@
 //! (GN `shorebird_release_min_delegations_version`). The bundled build
 //! manifest carries a `release-trust` bundle:
 //!
-//! * `root_chain`: root versions, oldest first. Entries at or below the
-//!   compiled version are skipped; each later one must be the next version
+//! * `root_chain`: root versions, oldest first. An optional entry at
+//!   the compiled version must be its exact, self-signed first entry. Each later entry must be the next version
 //!   and be signed by thresholds of both the previous and its own keys.
 //! * `delegations`: signed by a threshold of the final root, naming the keys
 //!   of each signing role and every revoked key.
@@ -20,7 +20,7 @@
 //! clock. Revocation and rotation reach a device through the compiled
 //! delegations floor of a newer native release.
 use crate::integrity::IntegrityFailure;
-use crate::security_inputs::is_sha256_id;
+use crate::security_inputs::{is_sha256_id, DEVELOPMENT_ROOT_PUBLIC_KEYS};
 use base64::Engine;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -121,15 +121,17 @@ struct TrustBundle {
 
 /// A public key whose ID was recomputed from its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Key {
-    id: String,
-    raw: Vec<u8>,
+pub(crate) struct Key {
+    pub id: String,
+    pub raw: Vec<u8>,
 }
 
-struct Root {
-    version: u64,
-    threshold: usize,
-    keys: Vec<Key>,
+#[derive(Debug)]
+pub(crate) struct Root {
+    pub version: u64,
+    pub threshold: usize,
+    pub keys: Vec<Key>,
+    pub expires_at: String,
 }
 
 /// The outcome of [`verify_bundle`]: the delegations in force, authorized by
@@ -137,13 +139,17 @@ struct Root {
 #[derive(Debug)]
 pub struct VerifiedTrust {
     pub root_version: u64,
+    pub root: Root,
+    pub root_history: Vec<(u64, [u8; 32])>,
+    pub issued_at: String,
+    pub expires_at: String,
     pub delegations_version: u64,
     /// SHA-256 of the delegations payload bytes; the build manifest binds it.
     pub delegations_sha256: [u8; 32],
-    root_key_ids: Vec<String>,
-    build_manifest: Vec<Key>,
-    artifact_catalog: Vec<Key>,
-    revoked_key_ids: Vec<String>,
+    pub root_key_ids: Vec<String>,
+    pub build_manifest: Vec<Key>,
+    pub artifact_catalog: Vec<Key>,
+    pub revoked_key_ids: Vec<String>,
 }
 
 fn malformed(why: &str) -> IntegrityFailure {
@@ -153,6 +159,27 @@ fn malformed(why: &str) -> IntegrityFailure {
 /// `sha256:` over a raw 32-byte Ed25519 public key.
 pub fn key_id(raw: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(raw)))
+}
+
+/// The wire protocol admits canonical, nonidentity points in the prime-order subgroup.
+pub(crate) fn valid_point(bytes: &[u8]) -> bool {
+    use curve25519_dalek::{edwards::CompressedEdwardsY, traits::IsIdentity};
+    let Ok(encoded) = <[u8; 32]>::try_from(bytes) else {
+        return false;
+    };
+    let compressed = CompressedEdwardsY(encoded);
+    compressed.decompress().is_some_and(|point| {
+        point.compress() == compressed && !point.is_identity() && point.is_torsion_free()
+    })
+}
+
+pub(crate) fn verify_ed25519(public: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    valid_point(public)
+        && signature.len() == 64
+        && valid_point(&signature[..32])
+        && ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
+            .verify(message, signature)
+            .is_ok()
 }
 
 /// Standard padded base64, canonical encodings only.
@@ -172,7 +199,7 @@ fn parse_keys<'a>(
     let mut keys: Vec<Key> = Vec::new();
     for (id, public) in entries {
         let raw = decode_b64(public, what)?;
-        if raw.len() != 32 || !is_sha256_id(id) || key_id(&raw) != id {
+        if !valid_point(&raw) || !is_sha256_id(id) || key_id(&raw) != id {
             return Err(malformed(what));
         }
         if keys.iter().any(|k| k.id == id) {
@@ -213,6 +240,7 @@ fn parse_root(payload: &[u8]) -> Result<Root, IntegrityFailure> {
         version: document.version,
         threshold: document.threshold,
         keys,
+        expires_at: document.expires_at,
     })
 }
 
@@ -222,7 +250,7 @@ type Signatures = Vec<(String, Vec<u8>)>;
 /// (payload bytes, signatures) after shape checks.
 fn open(envelope: &Envelope, what: &str) -> Result<(Vec<u8>, Signatures), IntegrityFailure> {
     let payload = decode_b64(&envelope.payload, what)?;
-    if envelope.signatures.is_empty() {
+    if envelope.signatures.is_empty() || envelope.signatures.len() > 2 * MAX_KEYS {
         return Err(malformed(what));
     }
     let mut signatures: Signatures = Vec::new();
@@ -255,11 +283,9 @@ fn count_valid(
     signatures
         .iter()
         .filter(|(id, signature)| {
-            keys.iter().find(|k| &k.id == id).is_some_and(|key| {
-                ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key.raw)
-                    .verify(&message, signature)
-                    .is_ok()
-            })
+            keys.iter()
+                .find(|k| &k.id == id)
+                .is_some_and(|key| verify_ed25519(&key.raw, &message, signature))
         })
         .count()
 }
@@ -269,6 +295,23 @@ pub fn verify_bundle(
     pinned_root: &[u8],
     min_delegations_version: u64,
     bundle: &[u8],
+    allow_development: bool,
+) -> Result<VerifiedTrust, IntegrityFailure> {
+    verify_bundle_history(
+        pinned_root,
+        min_delegations_version,
+        bundle,
+        allow_development,
+        false,
+    )
+}
+
+pub(crate) fn verify_bundle_history(
+    pinned_root: &[u8],
+    min_delegations_version: u64,
+    bundle: &[u8],
+    allow_development: bool,
+    strict_history: bool,
 ) -> Result<VerifiedTrust, IntegrityFailure> {
     let mut root = parse_root(pinned_root).map_err(|_| malformed("compiled release root"))?;
     if bundle.len() > MAX_BUNDLE_BYTES {
@@ -282,13 +325,40 @@ pub fn verify_bundle(
     if bundle.root_chain.len() > MAX_ROOT_CHAIN {
         return Err(malformed("root chain length"));
     }
-    for envelope in &bundle.root_chain {
+    let check_root = |root: &Root| -> Result<(), IntegrityFailure> {
+        if !allow_development
+            && root.keys.iter().any(|key| {
+                DEVELOPMENT_ROOT_PUBLIC_KEYS.contains(
+                    &base64::engine::general_purpose::STANDARD
+                        .encode(&key.raw)
+                        .as_str(),
+                )
+            })
+        {
+            return Err(IntegrityFailure::TrustDevelopment);
+        }
+        Ok(())
+    };
+    check_root(&root)?;
+    let mut root_key_ids: Vec<String> = root.keys.iter().map(|key| key.id.clone()).collect();
+    let mut root_history = vec![(root.version, Sha256::digest(pinned_root).into())];
+    for (index, envelope) in bundle.root_chain.iter().enumerate() {
         let (payload, signatures) = open(envelope, "root chain")?;
         let next = parse_root(&payload)?;
-        if next.version <= root.version {
+        check_root(&next)?;
+        if !strict_history && next.version <= root.version {
             continue;
         }
-        if next.version != root.version + 1 {
+
+        if index == 0 && payload == pinned_root {
+            if count_valid(ROOT_SIGNATURE_DOMAIN, &payload, &signatures, &root.keys)
+                < root.threshold
+            {
+                return Err(IntegrityFailure::TrustUnverified("root anchor signature"));
+            }
+            continue;
+        }
+        if root.version.checked_add(1) != Some(next.version) {
             return Err(IntegrityFailure::TrustUnverified("root chain gap"));
         }
         if count_valid(ROOT_SIGNATURE_DOMAIN, &payload, &signatures, &root.keys) < root.threshold
@@ -297,6 +367,12 @@ pub fn verify_bundle(
         {
             return Err(IntegrityFailure::TrustUnverified("root rotation"));
         }
+        for key in &next.keys {
+            if !root_key_ids.contains(&key.id) {
+                root_key_ids.push(key.id.clone());
+            }
+        }
+        root_history.push((next.version, Sha256::digest(&payload).into()));
         root = next;
     }
 
@@ -340,7 +416,9 @@ pub fn verify_bundle(
     // Role separation: no key in two roles, no root key in a role, no
     // revoked key delegated. The signing tools refuse to produce such a
     // document; a device refuses to rely on one.
-    let root_key_ids: Vec<String> = root.keys.iter().map(|k| k.id.clone()).collect();
+    if !strict_history {
+        root_key_ids = root.keys.iter().map(|key| key.id.clone()).collect();
+    }
     for key in build_manifest.iter().chain(&artifact_catalog) {
         if root_key_ids.contains(&key.id) || delegations.revoked_key_ids.contains(&key.id) {
             return Err(malformed("role separation"));
@@ -361,6 +439,10 @@ pub fn verify_bundle(
     }
     Ok(VerifiedTrust {
         root_version: root.version,
+        root,
+        root_history,
+        issued_at: delegations.issued_at,
+        expires_at: delegations.expires_at,
         delegations_version: delegations.version,
         delegations_sha256: Sha256::digest(&payload).into(),
         root_key_ids,
@@ -397,7 +479,7 @@ pub(crate) mod tests {
     use super::*;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
-    pub const ROOT_SEED: [u8; 32] = [1; 32];
+    pub const ROOT_SEED: [u8; 32] = [10; 32];
     pub const NEXT_ROOT_SEED: [u8; 32] = [2; 32];
     pub const MANIFEST_SEED: [u8; 32] = [7; 32];
     pub const NEXT_MANIFEST_SEED: [u8; 32] = [8; 32];
@@ -526,7 +608,7 @@ pub(crate) mod tests {
     }
 
     fn verify(bundle: &str) -> Result<VerifiedTrust, IntegrityFailure> {
-        verify_bundle(default_root().as_bytes(), 1, bundle.as_bytes())
+        verify_bundle(default_root().as_bytes(), 1, bundle.as_bytes(), false)
     }
 
     #[test]
@@ -585,7 +667,7 @@ pub(crate) mod tests {
             &[],
             &envelope(DELEGATIONS_SIGNATURE_DOMAIN, &rotated, &[ROOT_SEED]),
         );
-        let trust = verify_bundle(default_root().as_bytes(), 2, bundle.as_bytes()).unwrap();
+        let trust = verify_bundle(default_root().as_bytes(), 2, bundle.as_bytes(), false).unwrap();
         assert_eq!(
             trust.role_key(Role::BuildManifest, &id(&MANIFEST_SEED)),
             Err(IntegrityFailure::SignerRevoked)
@@ -599,7 +681,7 @@ pub(crate) mod tests {
             &[],
             &envelope(DELEGATIONS_SIGNATURE_DOMAIN, &dropped, &[ROOT_SEED]),
         );
-        let trust = verify_bundle(default_root().as_bytes(), 2, bundle.as_bytes()).unwrap();
+        let trust = verify_bundle(default_root().as_bytes(), 2, bundle.as_bytes(), false).unwrap();
         assert_eq!(
             trust.role_key(Role::BuildManifest, &id(&MANIFEST_SEED)),
             Err(IntegrityFailure::UntrustedSigner)
@@ -607,7 +689,13 @@ pub(crate) mod tests {
         // Replaying the old delegations (which still list the old key) is a
         // rollback once the engine compiles the version 2 floor.
         assert_eq!(
-            verify_bundle(default_root().as_bytes(), 2, default_bundle().as_bytes()).unwrap_err(),
+            verify_bundle(
+                default_root().as_bytes(),
+                2,
+                default_bundle().as_bytes(),
+                false
+            )
+            .unwrap_err(),
             IntegrityFailure::TrustRollback
         );
     }
@@ -713,14 +801,26 @@ pub(crate) mod tests {
             &default_delegations(),
             &[ROOT_SEED, NEXT_ROOT_SEED],
         );
-        assert!(verify_bundle(root.as_bytes(), 1, trust_bundle(&[], &both).as_bytes()).is_ok());
+        assert!(verify_bundle(
+            root.as_bytes(),
+            1,
+            trust_bundle(&[], &both).as_bytes(),
+            false
+        )
+        .is_ok());
         let one = envelope(
             DELEGATIONS_SIGNATURE_DOMAIN,
             &default_delegations(),
             &[ROOT_SEED, STRANGER_SEED],
         );
         assert_eq!(
-            verify_bundle(root.as_bytes(), 1, trust_bundle(&[], &one).as_bytes()).unwrap_err(),
+            verify_bundle(
+                root.as_bytes(),
+                1,
+                trust_bundle(&[], &one).as_bytes(),
+                false
+            )
+            .unwrap_err(),
             IntegrityFailure::TrustUnverified("delegations signature")
         );
         // The same key twice is malformed, not two signatures.
@@ -730,7 +830,12 @@ pub(crate) mod tests {
             &[ROOT_SEED, ROOT_SEED],
         );
         assert!(matches!(
-            verify_bundle(root.as_bytes(), 1, trust_bundle(&[], &twice).as_bytes()),
+            verify_bundle(
+                root.as_bytes(),
+                1,
+                trust_bundle(&[], &twice).as_bytes(),
+                false
+            ),
             Err(IntegrityFailure::TrustMalformed(_))
         ));
     }
@@ -794,14 +899,14 @@ pub(crate) mod tests {
             &default_root().replace("\"threshold\":1", "\"threshold\":2"),
         ] {
             assert_eq!(
-                verify_bundle(pin.as_bytes(), 1, good.as_bytes()).unwrap_err(),
+                verify_bundle(pin.as_bytes(), 1, good.as_bytes(), false).unwrap_err(),
                 IntegrityFailure::TrustMalformed("compiled release root".into())
             );
         }
         // Under another root, the bundle does not verify.
         let other = root_payload(1, 1, &[STRANGER_SEED]);
         assert_eq!(
-            verify_bundle(other.as_bytes(), 1, good.as_bytes()).unwrap_err(),
+            verify_bundle(other.as_bytes(), 1, good.as_bytes(), false).unwrap_err(),
             IntegrityFailure::TrustUnverified("delegations signature")
         );
     }
@@ -817,8 +922,15 @@ pub(crate) mod tests {
         let pin = base64::engine::general_purpose::STANDARD
             .decode(PYTHON_ROOT_PIN)
             .unwrap();
-        assert_eq!(String::from_utf8(pin.clone()).unwrap(), default_root());
-        let trust = verify_bundle(&pin, 1, PYTHON_BUNDLE.as_bytes()).unwrap();
+        assert_eq!(
+            String::from_utf8(pin.clone()).unwrap(),
+            root_payload(1, 1, &[[1; 32]])
+        );
+        assert_eq!(
+            verify_bundle(&pin, 1, PYTHON_BUNDLE.as_bytes(), false).unwrap_err(),
+            IntegrityFailure::TrustDevelopment
+        );
+        let trust = verify_bundle(&pin, 1, PYTHON_BUNDLE.as_bytes(), true).unwrap();
         assert!(trust
             .role_key(Role::BuildManifest, &id(&MANIFEST_SEED))
             .is_ok());

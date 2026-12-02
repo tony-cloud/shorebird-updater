@@ -35,6 +35,24 @@ app.
 flutter pub add shorebird_code_push
 ```
 
+## Installation enrollment
+
+Protocol-3 releases use an installation key when a patch has protected content.
+Run enrollment from the app's authenticated account flow.
+
+1. Call `ShorebirdUpdater().beginInstallationEnrollment()` to get the public
+   installation context. The updater creates a signing key in the platform
+   key store when this installation needs one.
+2. Send the exact JSON to your authenticated account backend. That backend
+   approves the installation key for the customer's entitled account and
+   returns its binding receipt.
+3. Pass the receipt JSON to `completeInstallationEnrollment(receipt)`. The
+   updater verifies it against the local installation and proves possession
+   to the update service.
+
+The calls return `null` or `false` when enrollment is unavailable or refused.
+Keep editor credentials on the backend.
+
 ## Usage
 
 Shorebird automatically checks for and downloads updates in the background.

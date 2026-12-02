@@ -5,6 +5,55 @@ use std::ffi::{c_char, CStr};
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 
+/// Inspect accepted provider registration without invoking the host.
+#[no_mangle]
+pub extern "C" fn shorebird_has_installation_key_provider_v3() -> bool {
+    crate::installation_provider::registered()
+}
+
+/// Resolve an interpreter key for the exact mapped artifact of a prepared token.
+///
+/// # Safety
+/// Non-null inputs must point to the indicated readable bytes. A non-null
+/// output with capacity 32 must point to a separate writable 32-byte buffer.
+#[no_mangle]
+pub unsafe extern "C" fn shorebird_resolve_interpreter_key_v3(
+    selection_id: u64,
+    artifact_sha256: *const u8,
+    digest_length: usize,
+    key_id: *const u8,
+    key_id_length: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> bool {
+    if out.is_null() || capacity != 32 {
+        return false;
+    }
+    let out: &mut [u8; 32] = unsafe { &mut *out.cast() };
+    crate::encrypted_patch::wipe(out);
+    if selection_id == 0
+        || artifact_sha256.is_null()
+        || digest_length != 32
+        || key_id.is_null()
+        || !(1..=128).contains(&key_id_length)
+    {
+        return false;
+    }
+    let digest: &[u8; 32] = unsafe { &*artifact_sha256.cast() };
+    let id = unsafe { std::slice::from_raw_parts(key_id, key_id_length) };
+    let Ok(id) = std::str::from_utf8(id) else {
+        return false;
+    };
+    super::log_on_error(
+        || {
+            crate::native_boot::resolve_interpreter_key_v3(selection_id, digest, id, out)?;
+            Ok(true)
+        },
+        "resolving authorized interpreter key",
+        false,
+    )
+}
+
 #[repr(C)]
 pub struct ShorebirdPathBytes {
     pub bytes: *const u8,
@@ -277,6 +326,64 @@ pub unsafe extern "C" fn shorebird_init_with_host(
     context: *mut libc::c_void,
     locator: *const ShorebirdMacOSResourceLocator,
 ) -> bool {
+    unsafe {
+        initialize_host(
+            parameters,
+            base_callbacks,
+            compiled_yaml,
+            options,
+            scope,
+            release_baseline_callbacks,
+            establish,
+            context,
+            locator,
+            if scope.is_null() { 1 } else { 2 },
+        )
+    }
+}
+
+/// Uses the protocol-3 signed package and the attempt-local host probe.
+#[no_mangle]
+pub unsafe extern "C" fn shorebird_init_selection_v3_with_host(
+    parameters: *const AppParameters,
+    base_callbacks: FileCallbacks,
+    compiled_yaml: *const c_char,
+    options: *const ShorebirdEngineOptions,
+    scope: *const c_char,
+    release_baseline_callbacks: FileCallbacks,
+    establish: Option<unsafe extern "C" fn(*mut libc::c_void, *mut u8) -> i32>,
+    context: *mut libc::c_void,
+    locator: *const ShorebirdMacOSResourceLocator,
+) -> bool {
+    unsafe {
+        initialize_host(
+            parameters,
+            base_callbacks,
+            compiled_yaml,
+            options,
+            scope,
+            release_baseline_callbacks,
+            establish,
+            context,
+            locator,
+            3,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn initialize_host(
+    parameters: *const AppParameters,
+    base_callbacks: FileCallbacks,
+    compiled_yaml: *const c_char,
+    options: *const ShorebirdEngineOptions,
+    scope: *const c_char,
+    release_baseline_callbacks: FileCallbacks,
+    establish: Option<unsafe extern "C" fn(*mut libc::c_void, *mut u8) -> i32>,
+    context: *mut libc::c_void,
+    locator: *const ShorebirdMacOSResourceLocator,
+    protocol: u32,
+) -> bool {
     let probe = || {
         let mut identity = [0u8; 32];
         match unsafe { establish?(context, identity.as_mut_ptr()) } {
@@ -298,7 +405,7 @@ pub unsafe extern "C" fn shorebird_init_with_host(
             base_callbacks,
             compiled_yaml,
             options,
-            !scope.is_null(),
+            protocol,
             scope,
             release_baseline_callbacks,
             Some(&probe),

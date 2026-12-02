@@ -62,6 +62,53 @@ void main() {
         throwsFormatException,
       );
     });
+
+    test('uses the v3 generation even when epoch and content match', () {
+      final current = identity('11')..['generation'] = '9223372036854775806';
+      final accepted = identity('11')..['generation'] = '9223372036854775807';
+      final status = VariantSelectionStatus.fromJson({
+        'version': 3,
+        'current': current,
+        'accepted': accepted,
+        'next_boot': {...accepted, 'reason': 'ready'},
+        'restart_required': false,
+      });
+      expect(status.version, 3);
+      expect(status.accepted.generation, BigInt.parse('9223372036854775807'));
+      expect(
+        status.nextBoot.authorization!.generation,
+        status.accepted.generation,
+      );
+      expect(status.restartRequired, isTrue);
+    });
+
+    test('recognizes a learned v3 head before the first grant', () {
+      final current = identity('0', patch: null)..['generation'] = '0';
+      final accepted = identity('0', patch: null)..['generation'] = '3';
+      final status = VariantSelectionStatus.fromJson({
+        'version': 3,
+        'current': current,
+        'accepted': accepted,
+        'next_boot': {...accepted, 'reason': 'no_authorization'},
+        'restart_required': true,
+      });
+      expect(status.accepted.generation, BigInt.from(3));
+      expect(status.accepted.epoch, BigInt.zero);
+      expect(status.accepted.digest, isNull);
+    });
+
+    test('requires canonical v3 generations and rejects unknown versions', () {
+      final invalid = snapshot()..['version'] = 3;
+      expect(
+        () => VariantSelectionStatus.fromJson(invalid),
+        throwsFormatException,
+      );
+      invalid['version'] = 4;
+      expect(
+        () => VariantSelectionStatus.fromJson(invalid),
+        throwsFormatException,
+      );
+    });
   });
 
   group('additive status FFI', () {
@@ -72,6 +119,7 @@ void main() {
 
     setUpAll(() {
       registerFallbackValue(Pointer<Char>.fromAddress(0));
+      registerFallbackValue(Pointer<Uint8>.fromAddress(0));
     });
 
     setUp(() {
@@ -136,6 +184,62 @@ void main() {
       when(bindings.shorebird_selection_status_json).thenReturn(nullptr);
       expect(updater.selectionStatus(), isNull);
       verifyNever(() => bindings.shorebird_free_status_string(any()));
+    });
+
+    test('older engines decline enrollment without touching FFI', () {
+      Updater.supportsSymbol = (_) => false;
+      expect(updater.beginInstallationEnrollment(), isNull);
+      expect(updater.completeInstallationEnrollment('{}'), isFalse);
+      verifyZeroInteractions(bindings);
+    });
+
+    test('enrollment needs completion and the matching string deallocator', () {
+      for (final missing in [
+        'shorebird_complete_installation_enrollment_v3',
+        'shorebird_free_string',
+      ]) {
+        Updater.supportsSymbol = (name) => name != missing;
+        expect(updater.beginInstallationEnrollment(), isNull);
+      }
+      verifyZeroInteractions(bindings);
+    });
+
+    test('copies the public enrollment context and frees it exactly once', () {
+      const context = '{"generation":"1","installation_key_id":"fixture"}';
+      final pointer = context.toNativeUtf8().cast<Char>();
+      when(bindings.shorebird_begin_installation_enrollment_v3)
+          .thenReturn(pointer);
+      when(() => bindings.shorebird_free_string(pointer)).thenAnswer((_) {
+        malloc.free(pointer);
+      });
+      expect(updater.beginInstallationEnrollment(), context);
+      verify(() => bindings.shorebird_free_string(pointer)).called(1);
+      verifyNever(() => bindings.shorebird_free_status_string(any()));
+    });
+
+    test('passes the exact UTF-8 receipt bytes to native completion', () {
+      const receipt = '{"value":"é"}';
+      final expected = utf8.encode(receipt);
+      when(
+        () => bindings.shorebird_complete_installation_enrollment_v3(
+          any(),
+          any(),
+        ),
+      ).thenAnswer((call) {
+        final pointer = call.positionalArguments.first as Pointer<Uint8>;
+        final length = call.positionalArguments[1] as int;
+        expect(length, expected.length);
+        expect(pointer.asTypedList(length), expected);
+        return true;
+      });
+      expect(updater.completeInstallationEnrollment(receipt), isTrue);
+    });
+
+    test('rejects empty or oversized UTF-8 receipts before calling native', () {
+      expect(updater.completeInstallationEnrollment(''), isFalse);
+      expect(updater.completeInstallationEnrollment('a' * 8193), isFalse);
+      expect(updater.completeInstallationEnrollment('é' * 4097), isFalse);
+      verifyZeroInteractions(bindings);
     });
   });
 }

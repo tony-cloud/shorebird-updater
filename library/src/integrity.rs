@@ -167,6 +167,7 @@ pub enum IntegrityFailure {
     TrustUnverified(&'static str),
     /// The delegations are older than the compiled minimum version.
     TrustRollback,
+    TrustDevelopment,
     PolicyMismatch(&'static str),
     ConfigDigestMismatch,
     ModuleUnbound,
@@ -193,6 +194,7 @@ impl IntegrityFailure {
             IntegrityFailure::TrustRootMissing => "trust_root_missing",
             IntegrityFailure::TrustMalformed(_) => "trust_malformed",
             IntegrityFailure::TrustUnverified(_) => "trust_unverified",
+            IntegrityFailure::TrustDevelopment => "trust_development",
             IntegrityFailure::TrustRollback => "trust_rollback",
             IntegrityFailure::PolicyMismatch(_) => "manifest_policy_mismatch",
             IntegrityFailure::ConfigDigestMismatch => "config_digest_mismatch",
@@ -291,7 +293,7 @@ pub struct BuildManifest {
     pub diversification_profile_id: Option<serde_json::Value>,
     /// Digest of the verified payload bytes, before JSON normalization.
     #[serde(skip)]
-    signed_json_sha256: [u8; 32],
+    pub(crate) signed_json_sha256: [u8; 32],
 }
 
 fn present<'de, D: serde::Deserializer<'de>>(
@@ -357,6 +359,12 @@ pub fn verify_token(
         return Err(malformed("token needs manifest, signature and trust"));
     };
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    if manifest_b64.len() > MAX_MANIFEST_BYTES.div_ceil(3) * 4
+        || signature_b64.len() != 86
+        || trust_b64.len() > release_trust::MAX_BUNDLE_BYTES.div_ceil(3) * 4
+    {
+        return Err(malformed("manifest, signature or trust size"));
+    }
     let manifest_bytes = b64
         .decode(manifest_b64)
         .map_err(|_| malformed("manifest is not base64url"))?;
@@ -376,8 +384,12 @@ pub fn verify_token(
     let pinned = base64::engine::general_purpose::STANDARD
         .decode(pinned)
         .map_err(|_| IntegrityFailure::TrustMalformed("compiled release root".into()))?;
-    let trust =
-        release_trust::verify_bundle(&pinned, policy.min_delegations_version, &trust_bytes)?;
+    let trust = release_trust::verify_bundle(
+        &pinned,
+        policy.min_delegations_version,
+        &trust_bytes,
+        policy.development_exceptions,
+    )?;
     // Only the signer selector is read before verification.
     #[derive(Deserialize)]
     struct Selector {
@@ -388,9 +400,9 @@ pub fn verify_token(
     let key = trust.role_key(release_trust::Role::BuildManifest, &selector.signer_key_id)?;
     let signed_json_sha256 = Sha256::digest(&manifest_bytes);
     let message = format!("{SIGNATURE_DOMAIN}{}", hex::encode(&signed_json_sha256));
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
-        .verify(message.as_bytes(), &signature)
-        .map_err(|_| IntegrityFailure::BadSignature)?;
+    if !release_trust::verify_ed25519(key, message.as_bytes(), &signature) {
+        return Err(IntegrityFailure::BadSignature);
+    }
     let mut manifest: BuildManifest =
         serde_json::from_slice(&manifest_bytes).map_err(|_| malformed("manifest fields"))?;
     manifest.signed_json_sha256 = signed_json_sha256.into();
@@ -1865,6 +1877,38 @@ pub(crate) mod tests {
         "v2.eyJzY2hlbWEiOiJvcGVuLXNob3JlYmlyZC5idWlsZC1tYW5pZmVzdCIsImNvbnRyYWN0X3ZlcnNpb24iOjIsInNlY3VyaXR5X3Byb2ZpbGUiOiJoYXJkZW5lZCIsInRvb2xjaGFpbl9pZCI6InNoYTI1Njo3MDIyOWU0MDdlNTMxMTQwMWFhMzI1MTQxOGVmZjEwNjQ2N2E3NTBjY2ZjYjdlOGZlN2I2MWM0NDQyNzAwMDQwIiwiZGV2ZWxvcG1lbnRfZXhjZXB0aW9ucyI6ZmFsc2UsInNpZ25lcl9rZXlfaWQiOiJzaGEyNTY6ZmU4MTJjMTJmM2FiNGNlNmFjNWRiNjlhYzM1MmY5MDZjYjFiMTFlZjQzZmIzM2UyNTJlZjdmZjU1MjI2Mzg4OSIsImRlbGVnYXRpb25zX3NoYTI1NiI6Ijc5YTYwNGZmOTFkNjhhYWRjYmQxMmM0ZmE0YTNlNDJjNWRjZTJiNGQ5Y2U3MWExZWYyMmRjMzk3N2NiOTk0ZGYiLCJjb25maWdfc2hhMjU2IjoiMDg0YzhkNjU0Mjg0YzBmY2Y5MmVkOWU4MTQxNGExNWRkMTk1MzI2MTJlNjMwMWQ5ZTE4NGU0ZTBlNjI0MjZjNCIsIm1vZHVsZXMiOlt7InBsYXRmb3JtIjoibGludXgiLCJhcmNoIjoieDg2XzY0IiwibWVhc3VyZW1lbnQiOiJzaGEyNTY6ZjE3NzE2OTI0NTE4NmJlOGUwZmEyZThlNmZmYjlkZjcwZjhkZDA4MjRjOGYzMDVjMDZlMTdmMzBmNjM5OTFjZCJ9XSwicGFja2FnZV9pZGVudGl0eSI6eyJhbmRyb2lkX3NpZ25pbmdfY2VydF9zaGEyNTYiOltdLCJhcHBsZV90ZWFtX2lkcyI6W119fQ.HK-FpA4qt5auJPBUoqhL0ixlBNl5kabAz_RW80B_ZLjc1anfgGMyzGNmAZAJyF8NCCeQurW91yB1aw6bxa2wCw.eyJjb250cmFjdF92ZXJzaW9uIjoyLCJkZWxlZ2F0aW9ucyI6eyJwYXlsb2FkIjoiZXlKamIyNTBjbUZqZEY5MlpYSnphVzl1SWpveUxDSmxlSEJwY21WelgyRjBJam9pTWpBek5pMHhNUzB3TVZRd01Eb3dNRG93TUZvaUxDSnBjM04xWldSZllYUWlPaUl5TURJMkxURXhMVEF4VkRBd09qQXdPakF3V2lJc0luSmxkbTlyWldSZmEyVjVYMmxrY3lJNlcxMHNJbkp2YkdWeklqcDdJbUZ5ZEdsbVlXTjBMV05oZEdGc2IyY2lPbHQ3SW10bGVWOXBaQ0k2SW5Ob1lUSTFOam80Tm1RME5tVXdPV1E1TW1JME1UTXhNREJpWWpZMVl6Rm1NRGs0TWpNMVpXUXlNMlJrWWpnMFpUQTRNV0kxTnpSak1qQmlaVEV4WkRFMVptUTJOVGcwSWl3aWJtOTBYMkZtZEdWeUlqb2lNakF6TmkweE1TMHdNVlF3TURvd01Eb3dNRm9pTENKdWIzUmZZbVZtYjNKbElqb2lNakF5TmkweE1TMHdNVlF3TURvd01Eb3dNRm9pTENKd2RXSnNhV05mYTJWNUlqb2lWblp6ZEVkMkwydGlNemxZTm5JelJqUjZWSEJZYUV0a1IyMTNVMEZHYTFkQ09YbzRMMUpyVVZoMGJ6MGlmVjBzSW1KMWFXeGtMVzFoYm1sbVpYTjBJanBiZXlKclpYbGZhV1FpT2lKemFHRXlOVFk2Wm1VNE1USmpNVEptTTJGaU5HTmxObUZqTldSaU5qbGhZek0xTW1ZNU1EWmpZakZpTVRGbFpqUXpabUl6TTJVeU5USmxaamRtWmpVMU1qSTJNemc0T1NJc0ltNXZkRjloWm5SbGNpSTZJakl3TXpZdE1URXRNREZVTURBNk1EQTZNREJhSWl3aWJtOTBYMkpsWm05eVpTSTZJakl3TWpZdE1URXRNREZVTURBNk1EQTZNREJhSWl3aWNIVmliR2xqWDJ0bGVTSTZJalpyY0hOWkswdGpWV2R4S3psV1FqZEZlVGRHSzFwV1NHUnhOaXQyYm5WVFVXZzNjV0ZTVWtjd2FYYzlJbjFkZlN3aWNtOXZkRjkyWlhKemFXOXVJam94TENKelkyaGxiV0VpT2lKdmNHVnVMWE5vYjNKbFltbHlaQzV5Wld4bFlYTmxMV1JsYkdWbllYUnBiMjV6SWl3aWRtVnljMmx2YmlJNk1YMD0iLCJzaWduYXR1cmVzIjpbeyJrZXlfaWQiOiJzaGEyNTY6MzQ3NTBmOThiZDU5ZmNmYzk0NmRhNDVhYWFiZTkzM2JlMTU0YTRiNTA5NGUxYzRhYmY0Mjg2NjUwNWYzYzk3ZSIsInNpZ25hdHVyZSI6ImI2NzQ1cFFFS2k4WHR4cHg3VzM5NlZqb1pWUWUxUXRNcUthWlJWeFJJcVJobk85NldnUngrK1lxdzFZeE1NR05XZEZYNlhwVnlDQkpQOGtjbEt3WUJBPT0ifV19LCJyb290X2NoYWluIjpbeyJwYXlsb2FkIjoiZXlKamIyNTBjbUZqZEY5MlpYSnphVzl1SWpveUxDSmxlSEJwY21WelgyRjBJam9pTWpBek5pMHhNUzB3T1ZRd01Eb3dNRG93TUZvaUxDSnJaWGx6SWpwYmV5SnJaWGxmYVdRaU9pSnphR0V5TlRZNk16UTNOVEJtT1RoaVpEVTVabU5tWXprME5tUmhORFZoWVdGaVpUa3pNMkpsTVRVMFlUUmlOVEE1TkdVeFl6UmhZbVkwTWpnMk5qVXdOV1l6WXprM1pTSXNJbkIxWW14cFkxOXJaWGtpT2lKcGIycHFNMWhSU2poYVdEbFZkSE4wVUV4d1pHTnpjRzVEWWpoa2JFSkpZamd6VTBsQllsRlFZakYzUFNKOVhTd2ljMk5vWlcxaElqb2liM0JsYmkxemFHOXlaV0pwY21RdWNtVnNaV0Z6WlMxeWIyOTBJaXdpZEdoeVpYTm9iMnhrSWpveExDSjJaWEp6YVc5dUlqb3hmUT09Iiwic2lnbmF0dXJlcyI6W3sia2V5X2lkIjoic2hhMjU2OjM0NzUwZjk4YmQ1OWZjZmM5NDZkYTQ1YWFhYmU5MzNiZTE1NGE0YjUwOTRlMWM0YWJmNDI4NjY1MDVmM2M5N2UiLCJzaWduYXR1cmUiOiJENE5KdWpSL3NZZHNHYWw4VS96VjhFUVY4ck1lZlc4UUR2NnNYdUMvVEd0Lys2YnArZGlpVS9VMjBwYit1VWEyaGxwaVZDTGxtcU1wb29UL2FycldEZz09In1dfV0sInNjaGVtYSI6Im9wZW4tc2hvcmViaXJkLnJlbGVhc2UtdHJ1c3QifQ\n",
     );
 
+    fn production_fixture_source(yaml: &str, production: &CompiledPolicy) -> ManifestSource {
+        let mut source = split_source(yaml);
+        let token = source.token.as_deref().unwrap();
+        let mut fixture_policy = production.clone();
+        fixture_policy.release_root = Some(trust::PYTHON_ROOT_PIN.to_owned());
+        assert!(matches!(
+            verify_token(&fixture_policy, token),
+            Err(IntegrityFailure::TrustDevelopment)
+        ));
+        fixture_policy.development_exceptions = true;
+        verify_token(&fixture_policy, token).unwrap();
+
+        // Keep Flutter's exact manifest, signer and signature. The synthetic production
+        // root authorizes the same build public key and delegations payload.
+        let (signed, _) = token.rsplit_once('.').unwrap();
+        let published: serde_json::Value = serde_json::from_str(trust::PYTHON_BUNDLE).unwrap();
+        let payload = base64::engine::general_purpose::STANDARD
+            .decode(published["delegations"]["payload"].as_str().unwrap())
+            .unwrap();
+        let delegated = trust::envelope(
+            release_trust::DELEGATIONS_SIGNATURE_DOMAIN,
+            std::str::from_utf8(&payload).unwrap(),
+            &[trust::ROOT_SEED],
+        );
+        let production_bundle = trust::trust_bundle(&[], &delegated);
+        source.token = Some(format!(
+            "{signed}.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(production_bundle)
+        ));
+        source
+    }
+
     #[test]
     fn flutter_tools_output_verifies() {
         let mut fake = Fake::new();
@@ -1872,7 +1916,7 @@ pub(crate) mod tests {
             path: "libflutter_linux_gtk.so".into(),
             measurement: crate::module_measurement::tests::ELF64_GOLDEN.into(),
         });
-        let source = split_source(FLUTTER_TOOLS_OUTPUT);
+        let source = production_fixture_source(FLUTTER_TOOLS_OUTPUT, &hardened_with_key());
         assert_eq!(
             evaluate(&hardened_with_key(), &source, "linux", "x86_64", &fake),
             Ok(())
@@ -1910,7 +1954,7 @@ pub(crate) mod tests {
             path: "libflutter_linux_gtk.so".into(),
             measurement: crate::module_measurement::tests::ELF64_GOLDEN.into(),
         });
-        let source = split_source(FLUTTER_TOOLS_V3_OUTPUT);
+        let source = production_fixture_source(FLUTTER_TOOLS_V3_OUTPUT, &diversified_with_key());
         assert_eq!(
             evaluate(&diversified_with_key(), &source, "linux", "x86_64", &fake),
             Ok(())

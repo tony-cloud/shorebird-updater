@@ -265,7 +265,7 @@ fn validate_context_hash(
     Ok((aad, nonce, transport_hash))
 }
 
-fn wipe(bytes: &mut [u8]) {
+pub(crate) fn wipe(bytes: &mut [u8]) {
     for byte in bytes {
         unsafe {
             std::ptr::write_volatile(byte, 0);
@@ -292,6 +292,14 @@ impl Drop for SecretKey {
 
 pub(crate) struct Plaintext(Cursor<Vec<u8>>);
 impl Plaintext {
+    pub(crate) fn from_buffer(buffer: Vec<u8>) -> Self {
+        Self(Cursor::new(buffer))
+    }
+
+    pub(crate) fn buffer(&mut self) -> &mut Vec<u8> {
+        self.0.get_mut()
+    }
+
     pub(crate) fn len(&self) -> u64 {
         self.0.get_ref().len() as u64
     }
@@ -555,6 +563,8 @@ mod tests {
     fn config(directory: &Path) -> UpdateConfig {
         let data = fixture();
         UpdateConfig {
+            selection_protocol: 1,
+            selection_package: None,
             selection_scope: None,
             selection_baseline: None,
             native_options: crate::native_boot::NativeOptions::default(),

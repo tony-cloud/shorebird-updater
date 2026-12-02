@@ -42,6 +42,7 @@ mod response_auth;
 /// Startup integrity gate: signed build manifest, loaded-module measurement
 /// and package identity (hardening P3).
 mod integrity;
+mod installation_provider;
 // File-image parsers are used at run time only on the platforms that measure
 // files (Windows); every platform tests all of them.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -62,3 +63,5 @@ mod security_inputs;
 
 /// Signed v2 selection verification and durable authorization.
 pub mod selection_v2;
+
+pub(crate) mod selection_v3;

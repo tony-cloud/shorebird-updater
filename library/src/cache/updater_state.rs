@@ -130,6 +130,13 @@ impl UpdaterState {
         self.serialized_state.client_id.clone()
     }
 
+    /// Keep the original installation ID and event queue while isolating v3
+    /// boot/cache bookkeeping from older protocols and other measured targets.
+    pub(crate) fn use_selection_cache(&mut self, cache: PathBuf, downloads: PathBuf) {
+        self.lifecycle = PatchLifecycle::load_or_default(cache, downloads);
+        self.lifecycle.enable_explicit_selection();
+    }
+
     pub fn set_client_id_override(&mut self, client_id: &str) -> Result<()> {
         ensure!(
             !client_id.is_empty(),

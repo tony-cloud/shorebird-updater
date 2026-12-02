@@ -14,12 +14,12 @@ use std::sync::{
 };
 
 static CHECKED_NATIVE_ONLY: AtomicBool = AtomicBool::new(false);
-static SELECTION_V2_ONLY: AtomicBool = AtomicBool::new(false);
-pub(crate) fn require_selection_v2_initialization() {
-    SELECTION_V2_ONLY.store(true, Ordering::Release);
+static SELECTION_PROTOCOL_FLOOR: AtomicU8 = AtomicU8::new(1);
+pub(crate) fn require_selection_protocol(protocol: u8) {
+    SELECTION_PROTOCOL_FLOOR.fetch_max(protocol, Ordering::AcqRel);
 }
-pub(crate) fn selection_v2_required() -> bool {
-    SELECTION_V2_ONLY.load(Ordering::Acquire)
+pub(crate) fn selection_protocol_floor() -> u8 {
+    SELECTION_PROTOCOL_FLOOR.load(Ordering::Acquire)
 }
 // A key-refused interpreter boot runs BASE for the remainder of this process,
 // even if clearing its durable breadcrumb fails. Never promote that breadcrumb
@@ -150,9 +150,10 @@ pub fn testing_reset_config() {
     *global_config().lock().expect("Config poisoned") = ProcessConfig::default();
     set_running_patch_number(None);
     crate::encrypted_patch::reset_provider();
+    crate::installation_provider::reset();
     crate::native_boot::reset();
     CHECKED_NATIVE_ONLY.store(false, Ordering::Relaxed);
-    SELECTION_V2_ONLY.store(false, Ordering::Relaxed);
+    SELECTION_PROTOCOL_FLOOR.store(1, Ordering::Relaxed);
     #[cfg(test)]
     crate::security::testing_set_compiled_policy(None);
     LAUNCH_OUTCOME.store(LaunchOutcome::Pending as u8, Ordering::Relaxed);
@@ -197,6 +198,8 @@ where
 // The config passed into init.  This is immutable once set and copyable.
 #[derive(Debug, Clone)]
 pub struct UpdateConfig {
+    pub(crate) selection_protocol: u8,
+    pub(crate) selection_package: Option<std::sync::Arc<crate::selection_v3::installed::Package>>,
     pub(crate) selection_scope: Option<crate::selection_v2::ReleaseScope>,
     pub(crate) selection_baseline: Option<Box<dyn ExternalFileProvider>>,
     pub(crate) native_options: crate::native_boot::NativeOptions,
@@ -259,6 +262,7 @@ pub(crate) fn set_config_with_native_options(
         network_hooks,
         native_options,
         checked,
+        1,
         None,
         None,
         None,
@@ -275,12 +279,18 @@ pub(crate) fn set_config_with_binding(
     network_hooks: NetworkHooks,
     native_options: crate::native_boot::NativeOptions,
     checked: bool,
+    protocol: u8,
     selection_scope: Option<crate::selection_v2::ReleaseScope>,
     selection_baseline: Option<Box<dyn ExternalFileProvider>>,
     initialization: Option<crate::native_boot::Initialization>,
     host_probe: Option<&dyn Fn() -> Option<[u8; 32]>>,
 ) -> Result<()> {
-    installed.require_route(selection_scope.is_some())?;
+    installed.require_protocol(u32::from(protocol))?;
+    anyhow::ensure!(
+        (protocol >= 2) == selection_scope.is_some()
+            && (protocol == 3) == installed.package.is_some(),
+        "Selection initialization is missing installed authority or scope"
+    );
     let yaml = &installed.parsed;
     let admitted = installed.options;
     #[cfg(target_os = "linux")]
@@ -365,6 +375,8 @@ pub(crate) fn set_config_with_binding(
         selection_baseline
     };
     let new_config = UpdateConfig {
+        selection_protocol: protocol,
+        selection_package: installed.package.clone(),
         selection_scope,
         selection_baseline,
         native_options,
@@ -388,7 +400,11 @@ pub(crate) fn set_config_with_binding(
             .to_owned(),
         network_hooks,
         file_provider,
-        patch_public_key: yaml.patch_public_key.to_owned(),
+        patch_public_key: if protocol == 3 {
+            None
+        } else {
+            yaml.patch_public_key.clone()
+        },
         patch_decryption_key_provider: crate::encrypted_patch::provider(),
         patch_decryption_key_provider_v2: crate::encrypted_patch::provider_v2(),
         patch_verification: admitted.patch_verification,
@@ -407,22 +423,29 @@ pub(crate) fn set_config_with_binding(
                 && scope.release_version == new_config.release_version
                 && scope.platform == current_platform()
                 && scope.arch == current_arch(),
-            "V2 installed release identity mismatch"
+            "Installed release scope mismatch"
         );
         anyhow::ensure!(
             new_config.patch_verification == PatchVerificationMode::Strict
                 && new_config.patch_response_verification
                     == PatchResponseVerificationMode::Required
-                && new_config.patch_public_key.is_some(),
-            "V2 requires pinned signatures and strict boot verification"
+                && (protocol == 3 || new_config.patch_public_key.is_some()),
+            "Selection requires pinned signatures and strict boot verification"
         );
         anyhow::ensure!(
-            new_config.patch_decryption_key_provider.is_none(),
-            "V2 cannot use legacy transport keys"
+            new_config.patch_decryption_key_provider.is_none()
+                && (protocol != 3 || new_config.patch_decryption_key_provider_v2.is_none()),
+            "Selection cannot use a lower-protocol key provider"
         );
+        if let Some(package) = &new_config.selection_package {
+            package.check_scope(scope, yaml, new_config.native_options.max_image_bytes)?;
+        }
         use sha2::{Digest, Sha256};
         let mut base = if scope.runtime_profile == "native-aot" {
-            anyhow::ensure!(new_config.patch_decryption_key_provider_v2.is_some() && new_config.native_options.encrypted(&new_config), "Native v2 requires a selection-aware provider and supported sealed FD/verified memory route");
+            anyhow::ensure!(
+                new_config.native_options.encrypted(&new_config),
+                "Native selection requires a supported sealed FD or verified memory route"
+            );
             // Android resolves the actual original libapp.so inside the
             // installed APK; Apple/native keep their existing base stream.
             crate::updater::patch_base(&new_config)?
@@ -434,7 +457,7 @@ pub(crate) fn set_config_with_binding(
             new_config
                 .selection_baseline
                 .as_ref()
-                .context("V2 requires independently supplied original bytecode baseline")?
+                .context("Selection requires an independently supplied original bytecode baseline")?
                 .open()?
         };
         let mut digest = Sha256::new();
@@ -448,7 +471,7 @@ pub(crate) fn set_config_with_binding(
         }
         anyhow::ensure!(
             hex::encode(digest.finalize()) == scope.base_artifact_hash,
-            "Compiled v2 baseline does not match installed original bytes"
+            "Compiled baseline does not match installed original bytes"
         );
     }
     new_config.native_options.validate()?;
@@ -456,8 +479,8 @@ pub(crate) fn set_config_with_binding(
 
     let validate_current_inputs = |new_config: &UpdateConfig| -> Result<()> {
         anyhow::ensure!(
-            !selection_v2_required() || new_config.selection_scope.is_some(),
-            "V2 initialization is required"
+            new_config.selection_protocol >= selection_protocol_floor(),
+            "Checked selection initialization is required"
         );
         anyhow::ensure!(
             new_config.patch_decryption_key_provider.map(|p| p as usize)
@@ -500,7 +523,11 @@ pub(crate) fn set_config_with_binding(
         if checked && new_config.native_options.encrypted(&new_config) {
             CHECKED_NATIVE_ONLY.store(true, Ordering::Release);
         }
-        if checked || initialization.is_some() {
+        if protocol == 3 {
+            // Initialize the client ID. Scoped boot recovery runs under the
+            // v3 journal lock after admission commits.
+            crate::updater::load_state_unselected(&new_config)?;
+        } else if checked || initialization.is_some() {
             crate::updater::handle_prior_boot_failure_for_config(&new_config)?;
             if new_config.native_options.encrypted(&new_config) {
                 let mut state = crate::updater::load_state(&new_config)?;
@@ -696,6 +723,7 @@ mod tests {
                     NetworkHooks::default(),
                     crate::native_boot::NativeOptions::default(),
                     checked,
+                    1,
                     None,
                     None,
                     None,

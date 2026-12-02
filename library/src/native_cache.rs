@@ -67,6 +67,17 @@ impl MemoryWriter {
         })
     }
     fn verify(self, patch: &Patch, size: u64, public_key: Option<&str>) -> Result<VerifiedMemory> {
+        let memory = self.verify_approved(&patch.hash, size)?;
+        crate::cache::check_patch_signature(
+            &patch.hash,
+            patch.hash_signature.as_deref(),
+            public_key,
+        )
+        .context(crate::UpdateError::InvalidSignature)?;
+        Ok(memory)
+    }
+
+    fn verify_approved(self, expected_hash: &str, size: u64) -> Result<VerifiedMemory> {
         ensure!(
             size == self.mapping.len() as u64 && size == self.written as u64,
             crate::UpdateError::CorruptPatch
@@ -74,9 +85,7 @@ impl MemoryWriter {
         // make_read_only consumes the only writable view; no alias is retained.
         let mapping = self.mapping.make_read_only()?;
         let hash = hex::encode(Sha256::digest(&mapping[..]));
-        ensure!(hash == patch.hash, crate::UpdateError::CorruptPatch);
-        crate::cache::check_patch_signature(&hash, patch.hash_signature.as_deref(), public_key)
-            .context(crate::UpdateError::InvalidSignature)?;
+        ensure!(hash == expected_hash, crate::UpdateError::CorruptPatch);
         Ok(VerifiedMemory(mapping))
     }
 }
@@ -110,6 +119,37 @@ pub(crate) fn reconstruct_memory(
 pub(crate) enum NativeImage {
     Sealed(File),
     Memory(VerifiedMemory),
+}
+
+/// Materialize an already independently approved v3 native image. Verify the
+/// signed measurement again after removing the only writable view.
+pub(crate) fn materialize_approved(
+    config: &UpdateConfig,
+    size: u64,
+    hash: &str,
+    reconstruct: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<NativeImage> {
+    ensure!(
+        size > 0 && size <= config.native_options.max_image_bytes,
+        ResourceLimit
+    );
+    match config.native_options.capability {
+        1 => {
+            let file = create_source()?;
+            let mut writer = BoundedHashWriter::new(file, size)?;
+            reconstruct(&mut writer)?;
+            let (mut file, written, _) = writer.finish();
+            ensure!(written == size, crate::UpdateError::CorruptPatch);
+            seal_approved(&mut file, hash, size)?;
+            Ok(NativeImage::Sealed(file))
+        }
+        2 => {
+            let mut writer = MemoryWriter::new(size, config.native_options.max_image_bytes)?;
+            reconstruct(&mut writer)?;
+            Ok(NativeImage::Memory(writer.verify_approved(hash, size)?))
+        }
+        _ => anyhow::bail!(TransportUnavailable),
+    }
 }
 
 /// Copy the installed plaintext into an anonymous loader source, then verify
@@ -434,6 +474,18 @@ pub(crate) fn seal_and_verify(
     size: u64,
     config: &UpdateConfig,
 ) -> Result<()> {
+    seal_approved(file, &patch.hash, size)?;
+    crate::cache::check_patch_signature(
+        &patch.hash,
+        patch.hash_signature.as_deref(),
+        config.patch_public_key.as_deref(),
+    )
+    .context(crate::UpdateError::InvalidSignature)?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn seal_approved(file: &mut File, expected_hash: &str, size: u64) -> Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd;
@@ -460,16 +512,15 @@ pub(crate) fn seal_and_verify(
             hash.update(&buffer[..count]);
         }
         let hash = hex::encode(hash.finalize());
-        ensure!(hash == patch.hash, crate::UpdateError::CorruptPatch);
-        crate::cache::check_patch_signature(
-            &hash,
-            patch.hash_signature.as_deref(),
-            config.patch_public_key.as_deref(),
-        )
-        .context(crate::UpdateError::InvalidSignature)?;
+        ensure!(hash == expected_hash, crate::UpdateError::CorruptPatch);
         file.seek(SeekFrom::Start(0))?;
         Ok(())
     }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn seal_approved(_: &mut File, _: &str, _: u64) -> Result<()> {
+    anyhow::bail!(TransportUnavailable)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]

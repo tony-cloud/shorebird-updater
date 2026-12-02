@@ -100,9 +100,9 @@ pub extern "C" fn shorebird_installation_id() -> *mut c_char {
     )
 }
 
-/// Atomic v2 current/accepted/effective-next status JSON, or NULL for v1/error.
-/// Epoch/patch values are decimal strings. Running context stays process-pinned;
-/// greater epoch/different digest requires restart even for identical content.
+/// Atomic v2 or v3 current/accepted/next status JSON, or NULL for v1/error.
+/// Generation, epoch and patch values are decimal strings where present.
+/// Running context stays process-pinned across newer authorization.
 /// Free using shorebird_free_status_string. Existing patch APIs are unchanged.
 #[no_mangle]
 pub extern "C" fn shorebird_selection_status_json() -> *mut c_char {

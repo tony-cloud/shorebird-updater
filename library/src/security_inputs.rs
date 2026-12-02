@@ -48,12 +48,17 @@ pub const ALL_ENV: [&str; 8] = [
     DIVERSIFICATION_PROFILE_ENV,
 ];
 
-/// Public key of the committed DEVELOPMENT-ONLY release root
-/// (`scripts/testdata/release-trust/root-1.DEVELOPMENT-ONLY.pem` in the
-/// workspace). Its private half is public, so only a visibly development
-/// build (development exceptions) may pin a root that contains it.
-pub const DEVELOPMENT_ROOT_PUBLIC_KEYS: [&str; 1] =
-    ["iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w="];
+/// Public keys of the committed DEVELOPMENT-ONLY release roots
+/// in the release-trust and selection-v3 corpora. Their private keys are public.
+pub const DEVELOPMENT_ROOT_PUBLIC_KEYS: [&str; 7] = [
+    "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=",
+    "N6jEuvwcT2SXIo/uZ9+wpqzMhfVkFj6Y2XAl6L1ntiA=",
+    "cCw8WmZEv666HeMhWlHNPgABglqBIzcVP77o/yOC+Wg=",
+    "wBqk4gZ/fxcIbHpnz8+jzLAkVy04NTJkUy6gCnliN6w=",
+    "xok7vHJeE2in58rnJgOo1LZ0u77v1IwYggrNSsM6keI=",
+    "UF6W4UuScLlYqDLidz9afxwMApQURxk8JgiEPTrB28A=",
+    "whKVw785B9w9txAmPHCWRLAjEuKypf/uZAZvZDH/V/o=",
+];
 
 const MAX_RELEASE_ROOT_BYTES: usize = 8 * 1024;
 

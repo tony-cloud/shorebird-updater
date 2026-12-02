@@ -288,6 +288,16 @@ pub(crate) fn libapp_path_from_settings(
 /// All runtime state access shares this policy, including native-source APIs.
 /// Call with the config lock held so a deferral cannot race a destructive reset.
 pub(crate) fn load_state(config: &UpdateConfig) -> anyhow::Result<UpdaterState> {
+    let mut state = load_state_unselected(config)?;
+    match config.selection_protocol {
+        2 => crate::selection_v2::recover_target(config, &mut state)?,
+        3 => crate::selection_v3::runtime::recover_target(config, &mut state)?,
+        _ => (),
+    }
+    Ok(state)
+}
+
+pub(crate) fn load_state_unselected(config: &UpdateConfig) -> anyhow::Result<UpdaterState> {
     let mut state = if crate::config::launch_deferred() {
         UpdaterState::load_existing(
             &config.storage_dir,
@@ -305,9 +315,10 @@ pub(crate) fn load_state(config: &UpdateConfig) -> anyhow::Result<UpdaterState> 
             config.patch_verification,
         )
     };
-    if config.selection_scope.is_some() {
-        state.lifecycle_mut().enable_explicit_selection();
-        crate::selection_v2::recover_target(config, &mut state)?;
+    match config.selection_protocol {
+        2 => state.lifecycle_mut().enable_explicit_selection(),
+        3 => crate::selection_v3::runtime::setup_state(config, &mut state)?,
+        _ => (),
     }
     Ok(state)
 }
@@ -375,6 +386,7 @@ pub fn init(
             NetworkHooks::default(),
             crate::native_boot::NativeOptions::default(),
             true,
+            1,
             None,
             None,
             None,
@@ -413,7 +425,11 @@ pub(crate) fn handle_prior_boot_failure_for_config(config: &UpdateConfig) -> any
     if crate::config::launch_deferred() {
         return Ok(());
     }
-    let mut state = load_state(config)?;
+    let mut state = if config.selection_protocol == 3 {
+        load_state_unselected(config)?
+    } else {
+        load_state(config)?
+    };
     if let Some(patch) = state.currently_booting_patch() {
         let boot_time_info = state
             .boot_started_at()
@@ -485,7 +501,11 @@ pub fn check_for_downloadable_update(channel: Option<&str>) -> anyhow::Result<bo
             config.channel = channel.to_owned();
         }
         return crate::updater_lock::with_updater_thread_lock(|_| {
-            crate::selection_v2::check(&config)
+            match config.selection_protocol {
+                2 => crate::selection_v2::check(&config),
+                3 => crate::selection_v3::runtime::check(&config),
+                _ => anyhow::bail!("Invalid installed selection protocol"),
+            }
         });
     }
     let (client_id, current_patch_number) = with_state(|state| {
@@ -680,8 +700,10 @@ fn update_internal(_: &UpdaterLockState, channel: Option<&str>) -> anyhow::Resul
         config.channel = channel.to_string();
     }
 
-    if config.selection_scope.is_some() {
-        return crate::selection_v2::update(&config);
+    match config.selection_protocol {
+        2 => return crate::selection_v2::update(&config),
+        3 => return crate::selection_v3::runtime::update(&config),
+        _ => (),
     }
 
     // A flush already running (one started at launch) covers the queue;
@@ -2149,38 +2171,13 @@ pub fn report_launch_success() -> anyhow::Result<()> {
             if crate::config::launch_deferred() {
                 return Ok(false);
             }
-            // We can tell the UpdaterState that we have successfully booted from the "next" patch
-            // and make that the "current" patch.
-            let mut state = load_state(config)?;
-
-            // None means we didn't boot from a patch, so there's nothing to record.
-            if let Some(booting_patch) = state.currently_booting_patch().filter(|booting| {
-                prepared_patch.is_none_or(|prepared| {
-                    prepared == Some(booting.number)
-                        && crate::config::running_patch_number() == prepared
+            if config.selection_protocol == 3 && prepared_patch.flatten().is_some() {
+                crate::selection_v3::runtime::with_boot_bookkeeping(config, || {
+                    record_launch_success(config, load_state_unselected(config)?, prepared_patch)
                 })
-            }) {
-                // Get the last successfully booted patch before we record the boot success.
-                let previous_boot_patch = state.last_successfully_booted_patch();
-
-                state.record_boot_success()?;
-
-                // A patch counts as installed the first time it boots, so a boot
-                // of the patch that last booted (including after a newer patch
-                // failed and we fell back to it) reports nothing.
-                if previous_boot_patch.map(|p| p.number) != Some(booting_patch.number) {
-                    let event = PatchEvent::new(
-                        config,
-                        EventType::PatchInstallSuccess,
-                        booting_patch.number,
-                        state.client_id(),
-                        None,
-                    );
-                    queue_or_send_event(&mut state, config, event);
-                }
+            } else {
+                record_launch_success(config, load_state(config)?, prepared_patch)
             }
-            crate::config::complete_launch();
-            Ok(!state.copy_events(1).is_empty())
         })
     })?;
     // Every launch sends what's queued, so events reach the server even when
@@ -2189,6 +2186,34 @@ pub fn report_launch_success() -> anyhow::Result<()> {
         spawn_event_flush();
     }
     Ok(())
+}
+
+fn record_launch_success(
+    config: &UpdateConfig,
+    mut state: UpdaterState,
+    prepared_patch: Option<Option<usize>>,
+) -> anyhow::Result<bool> {
+    if let Some(booting_patch) = state.currently_booting_patch().filter(|booting| {
+        prepared_patch.is_none_or(|prepared| {
+            prepared == Some(booting.number) && crate::config::running_patch_number() == prepared
+        })
+    }) {
+        let previous_boot_patch = state.last_successfully_booted_patch();
+        state.record_boot_success()?;
+        // Report the first successful launch of this content.
+        if previous_boot_patch.map(|p| p.number) != Some(booting_patch.number) {
+            let event = PatchEvent::new(
+                config,
+                EventType::PatchInstallSuccess,
+                booting_patch.number,
+                state.client_id(),
+                None,
+            );
+            queue_or_send_event(&mut state, config, event);
+        }
+    }
+    crate::config::complete_launch();
+    Ok(!state.copy_events(1).is_empty())
 }
 
 /// This does not return status.  The only output is the change to the saved

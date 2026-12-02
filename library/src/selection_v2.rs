@@ -674,7 +674,7 @@ pub(crate) fn with_authority_guard<T>(
     config: &crate::config::UpdateConfig,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let _guard = if config.selection_scope.is_some() {
+    let _guard = if config.selection_protocol == 2 {
         Some(
             JOURNAL_WRITES
                 .lock()
@@ -1207,6 +1207,7 @@ mod tests {
 }
 
 fn installed_scope(config: &crate::config::UpdateConfig, client_id: &str) -> Result<Scope> {
+    ensure!(config.selection_protocol == 2, "Selection protocol 2 required");
     let release = config
         .selection_scope
         .as_ref()
@@ -1219,6 +1220,7 @@ fn journal_for(config: &crate::config::UpdateConfig, scope: &Scope) -> Result<Se
 pub(crate) fn accepted_grant(
     config: &crate::config::UpdateConfig,
 ) -> Result<(VerifiedSelection, u64)> {
+    ensure!(config.selection_protocol == 2, "Selection protocol 2 required");
     let client_id =
         crate::cache::UpdaterState::read_client_id(&config.storage_dir, &config.release_version)?;
     let scope = installed_scope(config, &client_id)?;

@@ -57,6 +57,21 @@ typedef uint32_t ShorebirdBootSourceFailure;
 #endif // __cplusplus
 
 /**
+ * Process-lifetime installation key store. Callbacks may run on any updater
+ * thread. All input and output buffers are borrowed for the call only.
+ */
+typedef struct ShorebirdInstallationKeyProviderV3 {
+  uint32_t abi_version;
+  size_t struct_size;
+  void *user_data;
+  bool (*public_point)(void*, bool, uint8_t*);
+  bool (*sign_proof)(void*, const uint8_t*, size_t, uint8_t*);
+  bool (*read_key)(void*, const char*, uint8_t*);
+  bool (*write_key)(void*, const char*, const uint8_t*);
+  bool (*delete_key)(void*, const char*);
+} ShorebirdInstallationKeyProviderV3;
+
+/**
  * Struct containing configuration parameters for the updater.
  * Passed to `shorebird_init`.
  * NOTE: If this struct is changed all language bindings must be updated.
@@ -150,6 +165,35 @@ typedef struct ShorebirdBootMemory {
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/**
+ * Copies the provider table. The callback functions and user_data must
+ * remain available and thread-safe for the entire process lifetime.
+ *
+ * # Safety
+ * The pointer must be null or reference an aligned provider header and
+ * readable storage of the specified size.
+ */
+SHOREBIRD_EXPORT
+bool shorebird_set_installation_key_provider_v3(const struct ShorebirdInstallationKeyProviderV3 *provider);
+
+/**
+ * Begin deliberate installation enrollment. Returns an owned public JSON
+ * context freed by shorebird_free_string. This may perform network and disk
+ * I/O and should be called on a worker thread after successful v3 admission.
+ */
+SHOREBIRD_EXPORT char *shorebird_begin_installation_enrollment_v3(void);
+
+/**
+ * Complete installation enrollment with a receipt from the app's authenticated
+ * backend. This may perform network and disk I/O on the caller's thread.
+ *
+ * # Safety
+ * The pointer must be null or reference length readable bytes for this call.
+ */
+SHOREBIRD_EXPORT
+bool shorebird_complete_installation_enrollment_v3(const uint8_t *binding_receipt_json,
+                                                   uintptr_t length);
 
 /**
  * Register before initialization, mutually exclusive with the v1 provider.
@@ -320,7 +364,21 @@ bool shorebird_init_selection_v2(const struct AppParameters *parameters,
                                  struct FileCallbacks release_baseline_callbacks);
 
 /**
- * Copy verified v2 descriptor/digest for the prepared source token. NULL for
+ * Selects the protocol-3 route using the admitted package and original baseline.
+ *
+ * # Safety
+ * Arguments have the same lifetime and buffer contracts as shorebird_init_selection_v2.
+ */
+SHOREBIRD_EXPORT
+bool shorebird_init_selection_v3(const struct AppParameters *parameters,
+                                 struct FileCallbacks base_callbacks,
+                                 const char *compiled_yaml,
+                                 const struct ShorebirdEngineOptions *options,
+                                 const char *compiled_release_scope_json,
+                                 struct FileCallbacks release_baseline_callbacks);
+
+/**
+ * Copy verified selection context for the prepared source token. NULL for
  * BASE/v1 or error. The engine must validate interpreter envelope flavor,
  * license, key ID, expiry and original-baseline/runtime constraints against
  * this context before executing it or releasing a key. Free with

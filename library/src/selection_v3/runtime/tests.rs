@@ -1,0 +1,903 @@
+use super::*;
+use crate::{
+    c_api::{
+        admission::shorebird_resolve_interpreter_key_v3,
+        engine::{shorebird_set_installation_key_provider_v3, ShorebirdInstallationKeyProviderV3},
+    },
+    integrity, native_boot,
+    network::{DownloadResult, NetworkHooks},
+    selection_v3::{self, installed::Package},
+    yaml::{PatchResponseVerificationMode, PatchVerificationMode, YamlConfig},
+    ExternalFileProvider, ReadSeek,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serial_test::serial;
+use std::{
+    ffi::{c_char, c_void, CStr},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+
+const NOW: u64 = 1893456000;
+const CLIENT: &str = "fixture installation A";
+
+type PublicationHook = Box<dyn FnOnce() -> Result<()>>;
+thread_local! {
+    static BEFORE_INSTALL_PUBLICATION: std::cell::RefCell<Option<PublicationHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_install_publication() -> Result<()> {
+    let hook = BEFORE_INSTALL_PUBLICATION.with(|hook| hook.borrow_mut().take());
+    hook.map_or(Ok(()), |run| run())
+}
+
+fn bytes(path: &str) -> Vec<u8> {
+    fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/selection-v3")
+            .join(path),
+    )
+    .unwrap()
+}
+
+fn doc(path: &str) -> Value {
+    selection_v3::parse(&bytes(path), 256 * 1024, false).unwrap()
+}
+
+#[derive(Clone, Debug)]
+struct Baseline;
+impl ExternalFileProvider for Baseline {
+    fn open(&self) -> Result<Box<dyn ReadSeek>> {
+        Ok(Box::new(Cursor::new(bytes("content/native-base.bin"))))
+    }
+}
+
+#[derive(Default)]
+struct Provider {
+    operations: AtomicUsize,
+    key_reads: AtomicUsize,
+    key_creates: AtomicUsize,
+    cached: Mutex<Option<(String, [u8; 32])>>,
+    during_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+fn provider_context<'a>(context: *mut c_void) -> &'a Provider {
+    // The fixture owns the boxed provider until after resetting registration.
+    unsafe { &*context.cast::<Provider>() }
+}
+unsafe extern "C" fn point(context: *mut c_void, create: bool, output: *mut u8) -> bool {
+    let provider = provider_context(context);
+    provider.operations.fetch_add(1, Ordering::SeqCst);
+    if create {
+        provider.key_creates.fetch_add(1, Ordering::SeqCst);
+    }
+    let public = STANDARD
+        .decode(
+            doc("manifest.json")["known_values"]["p256_public_point_base64"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+    unsafe { std::ptr::copy_nonoverlapping(public.as_ptr(), output, 65) };
+    true
+}
+unsafe extern "C" fn sign(context: *mut c_void, _: *const u8, _: usize, _: *mut u8) -> bool {
+    provider_context(context)
+        .operations
+        .fetch_add(1, Ordering::SeqCst);
+    false
+}
+unsafe extern "C" fn read(context: *mut c_void, name: *const c_char, output: *mut u8) -> bool {
+    let provider = provider_context(context);
+    provider.operations.fetch_add(1, Ordering::SeqCst);
+    provider.key_reads.fetch_add(1, Ordering::SeqCst);
+    let changed = provider.during_read.lock().unwrap().take();
+    if let Some(changed) = changed {
+        changed();
+    }
+    let cached = provider.cached.lock().unwrap();
+    let Some((handle, key)) = cached.as_ref() else {
+        return false;
+    };
+    if unsafe { CStr::from_ptr(name) }.to_bytes() != handle.as_bytes() {
+        return false;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(key.as_ptr(), output, 32) };
+    true
+}
+unsafe extern "C" fn write(context: *mut c_void, _: *const c_char, _: *const u8) -> bool {
+    provider_context(context)
+        .operations
+        .fetch_add(1, Ordering::SeqCst);
+    false
+}
+unsafe extern "C" fn delete(context: *mut c_void, _: *const c_char) -> bool {
+    provider_context(context)
+        .operations
+        .fetch_add(1, Ordering::SeqCst);
+    false
+}
+
+fn fixture_download(content: &str, path: &Path) -> Result<DownloadResult> {
+    let downloaded = bytes(content);
+    let size = downloaded.len() as u64;
+    fs::write(path, downloaded)?;
+    Ok(DownloadResult {
+        total_bytes: size,
+        content_length: Some(size),
+    })
+}
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    provider: Box<Provider>,
+    config: UpdateConfig,
+}
+impl Fixture {
+    fn new(native: bool) -> Result<(Self, Selection)> {
+        crate::testing_reset_config();
+        mock_instant::global::MockClock::set_system_time(Duration::from_secs(NOW));
+        let tmp = tempfile::tempdir()?;
+        let (os, request_name, stem, generation) = if native {
+            ("linux", "approved-native-delivery", "native", 1)
+        } else {
+            (
+                "ios",
+                "approved-interpreter-envelope-wire-equals-transport",
+                "interpreter",
+                3,
+            )
+        };
+        let yaml = String::from_utf8(bytes(&format!("package/{os}/shorebird.yaml")))?;
+        let parsed = YamlConfig::from_yaml(&yaml).map_err(anyhow::Error::msg)?;
+        let source = integrity::split_source(&yaml);
+        let root = String::from_utf8(bytes("trust/pin.json"))?;
+        let mut policy = integrity::tests::policy_with_root(&root, 1);
+        policy.development_exceptions = true;
+        let manifest = integrity::verify_token(&policy, source.token.as_ref().unwrap())?;
+        let package = Arc::new(Package::admitted(
+            &policy,
+            &manifest,
+            &source,
+            &parsed,
+            selection_v3::verify_installed_policy(&parsed, &yaml)?,
+            &yaml,
+        )?);
+        let request = doc(&format!("requests/{request_name}.json"))["request"].clone();
+        let text = |k: &str| request[k].as_str().unwrap().to_owned();
+        let scope = crate::selection_v2::ReleaseScope {
+            app_id: text("app_id"),
+            release_version: text("release_version"),
+            platform: text("platform"),
+            arch: text("arch"),
+            runtime_profile: text("runtime_profile"),
+            base_artifact_hash: text("base_artifact_hash"),
+            host_abi_hash: request["host_abi_hash"].as_str().map(str::to_owned),
+        };
+        package.check_scope(&scope, &parsed, 4096)?;
+        let config = UpdateConfig {
+            selection_protocol: 3,
+            selection_package: Some(package.clone()),
+            selection_scope: Some(scope.clone()),
+            selection_baseline: Some(Box::new(Baseline)),
+            native_options: native_boot::NativeOptions {
+                capability: u32::from(native) * 2,
+                max_image_bytes: 4096,
+            },
+            storage_dir: tmp.path().join("storage"),
+            download_dir: tmp.path().join("downloads"),
+            auto_update: false,
+            channel: "stable".into(),
+            app_id: scope.app_id.clone(),
+            release_version: scope.release_version.clone(),
+            libapp_path: PathBuf::new(),
+            #[cfg(target_os = "linux")]
+            protected_original: None,
+            base_url: "https://patches.example.test:8443".into(),
+            network_hooks: NetworkHooks {
+                download_to_path_fn: Some(if native {
+                    |_, path, _| fixture_download("content/native-delivery.bin", path)
+                } else {
+                    |_, path, _| fixture_download("content/interpreter-transport.zst", path)
+                }),
+                ..NetworkHooks::default()
+            },
+            file_provider: Box::new(Baseline),
+            patch_public_key: None,
+            patch_decryption_key_provider: None,
+            patch_decryption_key_provider_v2: None,
+            patch_verification: PatchVerificationMode::Strict,
+            patch_response_verification: PatchResponseVerificationMode::Required,
+        };
+        let provider = Box::<Provider>::default();
+        let fixture = Self {
+            _temp: tmp,
+            provider,
+            config,
+        };
+        fixture.init()?;
+        updater::load_state_unselected(&fixture.config)?.set_client_id_override(CLIENT)?;
+
+        // The corpus provides signed captures with a fixed outstanding Q.
+        // This fixture uses that Q to exercise the installed verification, not
+        // a network signer or a replacement for production enrollment.
+        package.learn(
+            &fixture.config.storage_dir,
+            &scope,
+            &doc(&format!("trust/current-generation-{generation}.json")),
+            &doc(&format!("certificates/generation-{generation}.json")),
+            || NOW,
+        )?;
+        package.accept(
+            &fixture.config.storage_dir,
+            &scope,
+            CLIENT,
+            &request,
+            &doc(&format!("certificates/artifact-{stem}.json")),
+            &doc(&format!("certificates/selection-{stem}.json")),
+            4096,
+            || NOW,
+        )?;
+        let selected = current(&fixture.config)?
+            .0
+            .context("Fixture grant not accepted")?;
+        let (initial, _) = package.enrollment(&fixture.config.storage_dir, &scope, CLIENT, None)?;
+        package.enrollment(
+            &fixture.config.storage_dir,
+            &scope,
+            CLIENT,
+            Some((
+                &initial,
+                &json!({
+                    "binding_revision": "7",
+                    "installation_key_id": selected.online.payload["grant"]["installation_key_id"],
+                }),
+            )),
+        )?;
+        fixture.cache_key(&selected)?;
+        Ok((fixture, selected))
+    }
+
+    fn init(&self) -> Result<()> {
+        let provider = ShorebirdInstallationKeyProviderV3 {
+            abi_version: 3,
+            struct_size: std::mem::size_of::<ShorebirdInstallationKeyProviderV3>(),
+            user_data: std::ptr::from_ref(self.provider.as_ref()).cast_mut().cast(),
+            public_point: Some(point),
+            sign_proof: Some(sign),
+            read_key: Some(read),
+            write_key: Some(write),
+            delete_key: Some(delete),
+        };
+        assert!(unsafe { shorebird_set_installation_key_provider_v3(&provider) });
+        crate::admission::publish_config(None, || {
+            config::with_config_mut(|config| *config = Some(self.config.clone()));
+            Ok(())
+        })
+    }
+
+    fn cache_key(&self, selected: &Selection) -> Result<()> {
+        let known = &doc("manifest.json")["known_values"];
+        let payload = &selected.online.payload;
+        let grant = &payload["grant"];
+        let statement = &selected.statement.as_ref().unwrap().payload;
+        let (action, requested, key) = if selected.native() {
+            let encryption = &payload["delivery"]["encryption"];
+            let master = STANDARD.decode(
+                known["native_test_delivery_master_base64"]
+                    .as_str()
+                    .unwrap(),
+            )?;
+            let mut message = b"key\0".to_vec();
+            message.extend(selection_v3::unb64(&encryption["aad"], 1536, true)?);
+            let key = ring::hmac::sign(
+                &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &master),
+                &message,
+            );
+            (
+                "native-key",
+                &encryption["key_id"],
+                key.as_ref().try_into()?,
+            )
+        } else {
+            (
+                "interpreter-key",
+                &statement["artifact_key_id"],
+                STANDARD
+                    .decode(
+                        known["interpreter_test_content_key_base64"]
+                            .as_str()
+                            .unwrap(),
+                    )?
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let handle = digest(&encode(&json!({
+            "target_id": grant["target_id"],
+            "client_id_hash": grant["descriptor"]["scope"]["client_id_hash"],
+            "installation_key_id": grant["installation_key_id"],
+            "generation": grant["generation"],
+            "epoch": grant["descriptor"]["epoch"],
+            "grant_sha256": payload["grant_sha256"],
+            "statement_sha256": grant["statement_sha256"],
+            "action": action,
+            "requested_key_id": requested,
+        }))?);
+        if selected.native() {
+            assert_eq!(handle, known["native_delivery_cache_handle"]);
+        }
+        *self.provider.cached.lock().unwrap() = Some((handle, key));
+        Ok(())
+    }
+
+    fn install(&self, selected: &Selection) -> Result<PathBuf> {
+        let installed = Installed::new(&self.config)?;
+        let state = updater::load_state_unselected(&self.config)?;
+        let n = selected.patch_number().unwrap();
+        install(&installed, selected, &state, n)?;
+        Ok(state.lifecycle().installed_artifact_path(n))
+    }
+
+    fn cold_restart(&self) -> Result<()> {
+        crate::testing_reset_config();
+        self.init()
+    }
+
+    fn learn_revocation(&self) -> Result<()> {
+        learn_revocation(&self.config)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        crate::testing_reset_config();
+        mock_instant::global::MockClock::set_system_time(Duration::ZERO);
+    }
+}
+
+fn learn_revocation(config: &UpdateConfig) -> Result<()> {
+    config.selection_package.as_ref().unwrap().learn(
+        &config.storage_dir,
+        config.selection_scope.as_ref().unwrap(),
+        &doc("trust/current-generation-3.json"),
+        &doc("certificates/generation-3.json"),
+        || NOW,
+    )
+}
+
+fn resolve(token: u64, sha: &[u8; 32], key: &str) -> (bool, [u8; 32]) {
+    let mut output = [99; 32];
+    let ok = unsafe {
+        shorebird_resolve_interpreter_key_v3(
+            token,
+            sha.as_ptr(),
+            sha.len(),
+            key.as_ptr(),
+            key.len(),
+            output.as_mut_ptr(),
+            output.len(),
+        )
+    };
+    (ok, output)
+}
+
+#[test]
+#[serial]
+fn native_v3_persists_ciphertext_and_shares_a_verified_cold_image() -> Result<()> {
+    let (fixture, selected) = Fixture::new(true)?;
+    let path = fixture.install(&selected)?;
+    assert_eq!(fs::read(&path)?, bytes("content/native-delivery.bin"));
+    fixture.cold_restart()?;
+    let prepared = native_boot::prepare()?;
+    let number = selected.patch_number().unwrap();
+    assert_eq!(prepared.patch, Some(number));
+    let memory = native_boot::acquire_memory(prepared.id).unwrap();
+    assert_eq!(memory.bytes(), bytes("content/native-artifact.bin"));
+    assert!(native_boot::begin(prepared.id)?);
+    let mut identity = vec![b'S'];
+    identity.extend(prepared.id.to_be_bytes());
+    assert!(native_boot::commit_patch_source(&identity)?);
+    assert_eq!(updater::running_patch()?.unwrap().number, number);
+    let before = fixture.provider.key_reads.load(Ordering::SeqCst);
+    fixture.learn_revocation()?;
+    assert!(updater::next_boot_patch()?.is_none());
+    assert_eq!(updater::running_patch()?.unwrap().number, number);
+    assert!(Arc::ptr_eq(
+        &native_boot::acquire_memory(prepared.id).unwrap(),
+        &memory
+    ));
+    assert_eq!(fixture.provider.key_reads.load(Ordering::SeqCst), before);
+    assert_eq!(memory.bytes(), bytes("content/native-artifact.bin"));
+    assert_eq!(fixture.provider.key_creates.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn authority_change_inside_native_key_callback_freezes_base() -> Result<()> {
+    let (fixture, selected) = Fixture::new(true)?;
+    let path = fixture.install(&selected)?;
+    fixture.cold_restart()?;
+    let config = fixture.config.clone();
+    *fixture.provider.during_read.lock().unwrap() = Some(Box::new(move || {
+        learn_revocation(&config).unwrap();
+    }));
+    let reads = fixture.provider.key_reads.load(Ordering::SeqCst);
+    let prepared = native_boot::prepare()?;
+    assert!(prepared.patch.is_none());
+    assert!(prepared.memory.is_none());
+    assert_eq!(native_boot::prepare()?.id, prepared.id);
+    assert_eq!(fixture.provider.key_reads.load(Ordering::SeqCst), reads + 1);
+    assert_eq!(fs::read(path)?, bytes("content/native-delivery.bin"));
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn interpreter_v3_resolves_only_the_exact_prepared_ciphertext_and_current_interval() -> Result<()> {
+    let (fixture, selected) = Fixture::new(false)?;
+    let path = fixture.install(&selected)?;
+    let encrypted = bytes("content/interpreter-artifact.json");
+    assert_eq!(fs::read(path)?, encrypted);
+    fixture.cold_restart()?;
+    let prepared = native_boot::prepare()?;
+    assert_eq!(prepared.patch, selected.patch_number());
+    let context: Value =
+        serde_json::from_str(&native_boot::selection_context_json(prepared.id)?.unwrap())?;
+    assert_eq!(context["version"], 3);
+    assert_eq!(
+        context["statement"],
+        selected.statement.as_ref().unwrap().payload
+    );
+    let hash: [u8; 32] = Sha256::digest(&encrypted).into();
+    let key = context["statement"]["artifact_key_id"].as_str().unwrap();
+    let before = fixture.provider.key_reads.load(Ordering::SeqCst);
+    let before_operations = fixture.provider.operations.load(Ordering::SeqCst);
+    assert_eq!(resolve(prepared.id, &hash, key), (false, [0; 32]));
+    assert_eq!(
+        fixture.provider.operations.load(Ordering::SeqCst),
+        before_operations
+    );
+    assert!(native_boot::begin(prepared.id)?);
+    assert_eq!(resolve(prepared.id + 1, &hash, key), (false, [0; 32]));
+    assert_eq!(resolve(prepared.id, &[1; 32], key), (false, [0; 32]));
+    assert_eq!(resolve(prepared.id, &hash, "wrong-key"), (false, [0; 32]));
+    assert_eq!(fixture.provider.key_reads.load(Ordering::SeqCst), before);
+    assert_eq!(
+        fixture.provider.operations.load(Ordering::SeqCst),
+        before_operations
+    );
+    let (available, actual) = resolve(prepared.id, &hash, key);
+    assert!(available);
+    assert_eq!(
+        Some(actual),
+        fixture
+            .provider
+            .cached
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.1)
+    );
+    let mut identity = vec![b'S'];
+    identity.extend(prepared.id.to_be_bytes());
+    identity.extend(hash);
+    assert!(native_boot::commit_patch_source(&identity)?);
+    mock_instant::global::MockClock::set_system_time(Duration::from_secs(1893456600));
+    assert_eq!(resolve(prepared.id, &hash, key), (false, [0; 32]));
+    mock_instant::global::MockClock::set_system_time(Duration::from_secs(NOW));
+    assert_eq!(resolve(prepared.id, &hash, key), (false, [0; 32]));
+    assert_eq!(
+        updater::running_patch()?.map(|p| p.number),
+        selected.patch_number()
+    );
+    assert_eq!(
+        fixture.provider.key_reads.load(Ordering::SeqCst),
+        before + 1
+    );
+    assert_eq!(fixture.provider.key_creates.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn interpreter_stage_refuses_abort_expiry_and_cache_change_during_key_read() -> Result<()> {
+    for invalidate in 0..3 {
+        let (fixture, selected) = Fixture::new(false)?;
+        fixture.install(&selected)?;
+        fixture.cold_restart()?;
+        let prepared = native_boot::prepare()?;
+        let token = prepared.id;
+        let number = prepared.patch.unwrap();
+        let hash = Sha256::digest(bytes("content/interpreter-artifact.json")).into();
+        let key = selected.statement.as_ref().unwrap().payload["artifact_key_id"]
+            .as_str()
+            .unwrap();
+        assert!(native_boot::begin(token)?);
+        let config = fixture.config.clone();
+        *fixture.provider.during_read.lock().unwrap() = Some(Box::new(move || match invalidate {
+            0 => assert!(native_boot::abort(token, 0).unwrap()),
+            1 => mock_instant::global::MockClock::set_system_time(Duration::from_secs(1893456600)),
+            _ => updater::load_state_unselected(&config)
+                .unwrap()
+                .lifecycle()
+                .write_state(
+                    number,
+                    &PatchState::Installed {
+                        size: 1,
+                        signature: None,
+                    },
+                )
+                .unwrap(),
+        }));
+        assert_eq!(resolve(token, &hash, key), (false, [0; 32]));
+        let after = fixture.provider.operations.load(Ordering::SeqCst);
+        assert_eq!(resolve(token, &hash, key), (false, [0; 32]));
+        assert_eq!(fixture.provider.operations.load(Ordering::SeqCst), after);
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn lower_patch_and_signed_base_keep_the_running_source_pinned() -> Result<()> {
+    let (fixture, selected) = Fixture::new(true)?;
+    let installed = Installed::new(&fixture.config)?;
+    fixture.install(&selected)?;
+    let prepared = native_boot::prepare()?;
+    let lease = native_boot::acquire_memory(prepared.id).unwrap();
+    assert!(native_boot::begin(prepared.id)?);
+    let mut identity = vec![b'S'];
+    identity.extend(prepared.id.to_be_bytes());
+    assert!(native_boot::commit_patch_source(&identity)?);
+    let package = installed.package;
+    let storage = &installed.config.storage_dir;
+    let scope = installed.scope;
+
+    let lower = "greater-epoch-can-authorize-lower-content-number";
+    let request = doc(&format!("requests/{lower}.json"));
+    assert_eq!(
+        package.accept(
+            storage,
+            scope,
+            CLIENT,
+            &request["request"],
+            &doc("certificates/artifact-authorized-lower-number.json"),
+            &doc(&format!("certificates/{lower}.json")),
+            4096,
+            || NOW,
+        )?,
+        "patch"
+    );
+    let status: Value = serde_json::from_str(&native_boot::selection_status_json()?.unwrap())?;
+    assert_eq!(
+        status["current"]["patch_number"],
+        selected.patch_number().unwrap().to_string()
+    );
+    assert_eq!(status["accepted"]["patch_number"], "1");
+    assert_eq!(status["accepted"]["epoch"], "2");
+    assert_eq!(status["next_boot"]["reason"], "content_unavailable");
+    assert_eq!(status["restart_required"], true);
+
+    fixture.learn_revocation()?;
+    let base = "higher-root-generation-recovers-from-maximum-epoch";
+    let stale_request = doc(&format!("requests/{base}.json"));
+    let prior_response = doc(&format!("certificates/{base}.json"));
+    assert!(package
+        .accept(
+            storage,
+            scope,
+            CLIENT,
+            &stale_request["request"],
+            &Value::Null,
+            &prior_response,
+            4096,
+            || NOW,
+        )
+        .is_err());
+    // This installation accepted epoch 2, not the captured fixture's
+    // maximum epoch. The check retries with the newly learned prior.
+    let request = package.request(storage, scope, CLIENT, "stable", || NOW)?;
+    let mut response = selection_v3::Signed::open("online-selection", &prior_response)?.payload;
+    response["request"] = request.clone();
+    let raw = encode(&response)?;
+    let seed = Sha256::digest(b"public selection-v3 fixture: online-3");
+    let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    let signature = signer.sign(
+        format!(
+            "open-shorebird.online-selection-signature.v3:{}",
+            digest(&raw)
+        )
+        .as_bytes(),
+    );
+    let signed_base = json!({
+        "payload": STANDARD.encode(raw),
+        "signatures": [{
+            "key_id": response["signer_key_id"],
+            "signature": STANDARD.encode(signature.as_ref()),
+        }],
+    });
+    assert_eq!(
+        package.accept(
+            storage,
+            scope,
+            CLIENT,
+            &request,
+            &Value::Null,
+            &signed_base,
+            4096,
+            || NOW,
+        )?,
+        "base"
+    );
+    let status: Value = serde_json::from_str(&native_boot::selection_status_json()?.unwrap())?;
+    assert_eq!(status["current"]["generation"], "1");
+    assert_eq!(status["accepted"]["generation"], "3");
+    assert_eq!(status["accepted"]["epoch"], "1");
+    assert_eq!(status["next_boot"]["reason"], "selected_base");
+    assert!(updater::next_boot_patch()?.is_none());
+    assert_eq!(
+        updater::running_patch()?.map(|p| p.number),
+        selected.patch_number()
+    );
+    mock_instant::global::MockClock::set_system_time(Duration::from_secs(1893456600));
+    let operations = fixture.provider.operations.load(Ordering::SeqCst);
+    let repeat = native_boot::prepare()?;
+    assert_eq!(repeat.id, prepared.id);
+    assert!(native_boot::begin(prepared.id)?);
+    assert!(!native_boot::begin(prepared.id + 1)?);
+    assert!(Arc::ptr_eq(
+        &native_boot::acquire_memory(prepared.id).unwrap(),
+        &lease
+    ));
+    assert_eq!(
+        fixture.provider.operations.load(Ordering::SeqCst),
+        operations
+    );
+    crate::admission::refuse("config_digest_mismatch");
+    assert!(native_boot::begin(prepared.id).is_err());
+    assert!(native_boot::acquire_memory(prepared.id).is_none());
+    fixture.cold_restart()?;
+    assert!(native_boot::prepare()?.patch.is_none());
+    assert_eq!(
+        fixture.provider.operations.load(Ordering::SeqCst),
+        operations
+    );
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn response_retires_old_cached_keys_before_reading_isolated_content() -> Result<()> {
+    let trust = doc("trust/build-revoked.json");
+    let delegation = doc("certificates/build-revoked.json");
+    let head = format!(r#"{{"version":3,"trust":{trust},"delegation":{delegation}"#);
+    let trust_with_duplicate = format!(r#"{{"schema":"duplicate",{}"#, &trust.to_string()[1..]);
+    for (wire, learned) in [
+        (
+            format!(r#"{head},"statement":null,"selection":{{"payload":"a","payload":"b"}}}}"#),
+            true,
+        ),
+        (
+            format!(r#"{head},"statement":1.25,"selection":null}}"#),
+            true,
+        ),
+        (
+            format!(r#"{head},"statement":null,"selection":{{"payload":"\u0000"}}}}"#),
+            true,
+        ),
+        (
+            format!(r#"{head},"statement":null,"selection":[true,]}}"#),
+            false,
+        ),
+        (
+            format!(r#"{head},"tr\u0075st":{trust},"statement":null,"selection":null}}"#),
+            false,
+        ),
+        (
+            format!(
+                r#"{{"version":3,"trust":{trust_with_duplicate},"delegation":{delegation},"statement":null,"selection":null}}"#
+            ),
+            false,
+        ),
+    ] {
+        let (fixture, selected) = Fixture::new(true)?;
+        let path = fixture.install(&selected)?;
+        let before = fixture.provider.operations.load(Ordering::SeqCst);
+        let installed = Installed::new(&fixture.config)?;
+        let request = installed.package.request(
+            &fixture.config.storage_dir,
+            installed.scope,
+            CLIENT,
+            "stable",
+            || NOW,
+        )?;
+        assert!(
+            installed
+                .package
+                .accept_response(
+                    &fixture.config.storage_dir,
+                    installed.scope,
+                    CLIENT,
+                    &request,
+                    wire.as_bytes(),
+                    4096,
+                    || NOW,
+                )
+                .is_err(),
+            "{wire}"
+        );
+        fixture.cold_restart()?;
+        assert!(path.is_file());
+        let next = native_boot::prepare()?;
+        if learned {
+            assert!(next.patch.is_none());
+            assert_eq!(fixture.provider.operations.load(Ordering::SeqCst), before);
+            let status: Value =
+                serde_json::from_str(&native_boot::selection_status_json()?.unwrap())?;
+            assert_eq!(status["accepted"]["generation"], "3");
+        } else {
+            assert_eq!(next.patch, selected.patch_number());
+            assert!(fixture.provider.operations.load(Ordering::SeqCst) > before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn staged_key_waiting_for_journal_lock_observes_expiry_before_provider_access() -> Result<()> {
+    let (fixture, selected) = Fixture::new(false)?;
+    fixture.install(&selected)?;
+    fixture.cold_restart()?;
+    let prepared = native_boot::prepare()?;
+    assert!(native_boot::begin(prepared.id)?);
+    let key = selected.statement.as_ref().unwrap().payload["artifact_key_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let digest = Sha256::digest(bytes("content/interpreter-artifact.json")).into();
+    let package = fixture.config.selection_package.as_ref().unwrap();
+    let authority_guard = package.lock_journal_for_test(&fixture.config.storage_dir)?;
+    let operations = fixture.provider.operations.load(Ordering::SeqCst);
+    let (about_to_lock, waiting) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        super::super::journal::BEFORE_LOCK.with(|hook| *hook.borrow_mut() = Some(about_to_lock));
+        resolve(prepared.id, &digest, &key)
+    });
+    let reached_lock = waiting.recv_timeout(Duration::from_secs(10));
+    mock_instant::global::MockClock::set_system_time(Duration::from_secs(1893456600));
+    drop(authority_guard);
+    let resolved = worker.join().unwrap();
+    reached_lock?;
+    assert_eq!(resolved, (false, [0; 32]));
+    assert_eq!(
+        fixture.provider.operations.load(Ordering::SeqCst),
+        operations
+    );
+    mock_instant::global::MockClock::set_system_time(Duration::from_secs(NOW));
+    fixture.cold_restart()?;
+    assert!(native_boot::prepare()?.patch.is_none());
+    assert_eq!(current(&fixture.config)?.1, 1893456600);
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn concurrent_install_preserves_boot_breadcrumb_for_same_patch() -> Result<()> {
+    let (fixture, selected) = Fixture::new(true)?;
+    let number = selected.patch_number().unwrap();
+    let config = fixture.config.clone();
+    let marker = selected.cache_marker()?;
+    let boot_started_at = NOW + 5;
+    BEFORE_INSTALL_PUBLICATION.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            // Model a separate process, which shares the journal and disk
+            // state while holding its own process-local configuration lock.
+            let package = config.selection_package.as_ref().unwrap();
+            let _journal = package.lock_journal_for_test(&config.storage_dir)?;
+            let mut state = updater::load_state_unselected(&config)?;
+            assert_eq!(state.lifecycle().pointers().next_boot_patch, None);
+            let dest = state.lifecycle().installed_artifact_path(number);
+            fs::write(dest, bytes("content/native-delivery.bin"))?;
+            state.lifecycle().write_state(number, &marker)?;
+            state
+                .lifecycle_mut()
+                .select_authorized_target(Some(number))?;
+            mock_instant::global::MockClock::set_system_time(Duration::from_secs(boot_started_at));
+            state.record_boot_start_for_patch(number)
+        }));
+    });
+    let publication = fixture.install(&selected);
+    let unused_hook = BEFORE_INSTALL_PUBLICATION.with(|hook| hook.borrow_mut().take());
+    publication?;
+    assert!(unused_hook.is_none());
+    let state = updater::load_state_unselected(&fixture.config)?;
+    let pointers = state.lifecycle().pointers();
+    assert_eq!(pointers.next_boot_patch, Some(number));
+    assert_eq!(pointers.currently_booting_patch, Some(number));
+    assert_eq!(pointers.boot_started_at, Some(boot_started_at));
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn expiry_at_final_key_release_or_after_boot_breadcrumb_refuses_the_effect() -> Result<()> {
+    for native in [false, true] {
+        let (fixture, selected) = Fixture::new(native)?;
+        fixture.install(&selected)?;
+        fixture.cold_restart()?;
+        let prepared = native_boot::prepare()?;
+        assert!(native_boot::begin(prepared.id)?);
+        native_boot::BEFORE_V3_FINAL_USE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| {
+                mock_instant::global::MockClock::set_system_time(Duration::from_secs(1893456600));
+            }));
+        });
+        if native {
+            let mut identity = vec![b'S'];
+            identity.extend(prepared.id.to_be_bytes());
+            assert!(native_boot::commit_patch_source(&identity).is_err());
+            assert!(!crate::admission::source_committed());
+            assert!(updater::load_state_unselected(&fixture.config)?
+                .currently_booting_patch()
+                .is_none());
+            assert!(updater::running_patch()?.is_none());
+        } else {
+            let digest = Sha256::digest(bytes("content/interpreter-artifact.json")).into();
+            let key = selected.statement.as_ref().unwrap().payload["artifact_key_id"]
+                .as_str()
+                .unwrap();
+            assert_eq!(resolve(prepared.id, &digest, key), (false, [0; 32]));
+        }
+        assert!(native_boot::BEFORE_V3_FINAL_USE.with(|hook| hook.borrow().is_none()));
+        mock_instant::global::MockClock::set_system_time(Duration::from_secs(NOW));
+        fixture.cold_restart()?;
+        assert!(native_boot::prepare()?.patch.is_none());
+        assert_eq!(current(&fixture.config)?.1, 1893456600);
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn newer_authenticated_build_revocation_wins_with_missing_selection_and_content() -> Result<()> {
+    let (fixture, selected) = Fixture::new(true)?;
+    let path = fixture.install(&selected)?;
+    let reads = fixture.provider.key_reads.load(Ordering::SeqCst);
+    fs::remove_file(path)?;
+    let installed = Installed::new(&fixture.config)?;
+    let q = installed.package.request(
+        &fixture.config.storage_dir,
+        installed.scope,
+        CLIENT,
+        "stable",
+        || NOW,
+    )?;
+    let result = installed.package.accept_response(
+        &fixture.config.storage_dir,
+        installed.scope,
+        CLIENT,
+        &q,
+        &serde_json::to_vec(&json!({
+            "version": 3,
+            "trust": doc("trust/build-revoked.json"),
+            "delegation": doc("certificates/build-revoked.json"),
+        }))?,
+        4096,
+        || NOW,
+    );
+    assert!(result.is_err());
+    fixture.cold_restart()?;
+    let base = native_boot::prepare()?;
+    assert!(base.patch.is_none());
+    assert_eq!(fixture.provider.key_reads.load(Ordering::SeqCst), reads);
+    let status: Value = serde_json::from_str(&native_boot::selection_status_json()?.unwrap())?;
+    assert_eq!(status["accepted"]["generation"], "3");
+    assert_eq!(status["accepted"]["epoch"], "0");
+    Ok(())
+}
