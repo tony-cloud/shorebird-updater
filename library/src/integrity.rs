@@ -21,28 +21,54 @@
 //! It binds the compiled policy (profile, toolchain, development exceptions),
 //! the SHA-256 of every shorebird.yaml byte before its own line, the
 //! measurement of the engine module for each platform/architecture, and
-//! optional platform package identities.
+//! target-specific package identities where supported.
 //!
-//! [`check`] runs in hardened builds on every initialization path, before
-//! any configuration is published. It verifies the exact bytes the engine
-//! handed over and that the updater parses (read once: the digest and the
-//! parse come from the same string), measures the module actually loaded,
-//! and asks the platform for the package identity. A failure publishes no
-//! configuration, so no key provider is called and no patch is activated;
-//! the engine boots the bundled base and no data is deleted. Legacy builds
-//! never call it.
+//! Hardened admission authenticates the raw YAML before parsing it, checks
+//! the parsed policy against the compiled minimum, and then verifies the
+//! loaded engine and the declared deployment trust boundary.
 //!
 //! These are in-process checks. On a compromised OS, or in a process whose
 //! code was modified to skip them, they detect nothing; see the contract for
 //! what is detection and what is prevention.
 use crate::module_measurement::{measure_running_module, MeasureError, RunningModule};
+#[cfg(target_os = "linux")]
+pub(crate) use crate::package_identity::linux_deployment::{
+    bind_linux_install_paths, open_linux_original_aot, reopen_linux_file,
+};
+#[cfg(target_os = "android")]
+pub(crate) use crate::package_identity::{bind_android_signers, MAX_ANDROID_SIGNERS};
 use crate::release_trust;
 use crate::security::CompiledPolicy;
 use crate::security_inputs::is_sha256_id;
 use base64::Engine;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::path::Path;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_linux_scope(
+    policy: &CompiledPolicy,
+    bytes: &[u8],
+) -> Result<(), IntegrityFailure> {
+    #[cfg(test)]
+    if tests::uses_synthetic_deployment(policy) {
+        return Ok(());
+    }
+    let _ = policy;
+    crate::package_identity::linux_deployment::check_linux_scope(bytes)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn validate_linux_original_aot(
+    policy: &CompiledPolicy,
+    path: &std::path::Path,
+) -> Result<Option<std::fs::File>, IntegrityFailure> {
+    #[cfg(test)]
+    if tests::uses_synthetic_deployment(policy) {
+        return Ok(None);
+    }
+    let _ = policy;
+    crate::package_identity::linux_deployment::validate_linux_original_aot(path).map(Some)
+}
 
 /// The YAML key carrying the signed manifest; always the last line.
 pub const MANIFEST_KEY: &str = "shorebird_build_manifest";
@@ -63,6 +89,9 @@ pub struct ManifestSource {
     /// SHA-256 of the YAML bytes before the manifest line (all bytes when
     /// there is no manifest line).
     pub config_sha256: [u8; 32],
+    /// SHA-256 of the exact YAML handed to the admission gate.
+    #[cfg(target_os = "linux")]
+    yaml_sha256: [u8; 32],
     pub token: Option<String>,
     /// Why the manifest line is malformed, if it is.
     pub problem: Option<&'static str>,
@@ -73,7 +102,11 @@ pub struct ManifestSource {
 /// start, and the text must contain no carriage return (writers emit `\n`
 /// only, and every engine embedder passes those bytes through unchanged).
 pub fn split_source(yaml: &str) -> ManifestSource {
-    let mut source = ManifestSource::default();
+    let mut source = ManifestSource {
+        #[cfg(target_os = "linux")]
+        yaml_sha256: Sha256::digest(yaml.as_bytes()).into(),
+        ..ManifestSource::default()
+    };
     let occurrences: Vec<usize> = yaml.match_indices(MANIFEST_KEY).map(|(i, _)| i).collect();
     let Some(&at) = occurrences.first() else {
         source.config_sha256 = Sha256::digest(yaml.as_bytes()).into();
@@ -142,6 +175,10 @@ pub enum IntegrityFailure {
     PackageIdentityUnavailable(String),
     PackageIdentityMismatch,
     PackageIdentityUnsupported,
+    DeploymentTrustMissing,
+    DeploymentTrustInvalid,
+    DeploymentEnrollmentMissing,
+    DeploymentEnrollmentInvalid,
 }
 
 impl IntegrityFailure {
@@ -165,6 +202,10 @@ impl IntegrityFailure {
             IntegrityFailure::PackageIdentityUnavailable(_) => "package_identity_unavailable",
             IntegrityFailure::PackageIdentityMismatch => "package_identity_mismatch",
             IntegrityFailure::PackageIdentityUnsupported => "package_identity_unsupported",
+            IntegrityFailure::DeploymentTrustMissing => "deployment_trust_missing",
+            IntegrityFailure::DeploymentTrustInvalid => "deployment_trust_invalid",
+            IntegrityFailure::DeploymentEnrollmentMissing => "deployment_enrollment_missing",
+            IntegrityFailure::DeploymentEnrollmentInvalid => "deployment_enrollment_invalid",
         }
     }
 }
@@ -248,6 +289,9 @@ pub struct BuildManifest {
     /// `null`) is `Some`, so a v2 manifest cannot carry it at all.
     #[serde(default, deserialize_with = "present")]
     pub diversification_profile_id: Option<serde_json::Value>,
+    /// Digest of the verified payload bytes, before JSON normalization.
+    #[serde(skip)]
+    signed_json_sha256: [u8; 32],
 }
 
 fn present<'de, D: serde::Deserializer<'de>>(
@@ -283,8 +327,14 @@ fn is_lower_hex(value: &str, len: usize) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-const PLATFORMS: [&str; 5] = ["android", "ios", "linux", "macos", "windows"];
-const ARCHES: [&str; 4] = ["aarch64", "arm", "x86", "x86_64"];
+fn supported_module_target(platform: &str, arch: &str) -> bool {
+    matches!(
+        (platform, arch),
+        ("android", "aarch64" | "arm" | "x86" | "x86_64")
+            | ("ios", "aarch64")
+            | ("linux" | "macos" | "windows", "aarch64" | "x86_64")
+    )
+}
 
 /// Decodes and authenticates a manifest token: the release-trust bundle
 /// against the compiled release root, then the manifest signature against
@@ -336,15 +386,14 @@ pub fn verify_token(
     let selector: Selector =
         serde_json::from_slice(&manifest_bytes).map_err(|_| malformed("manifest JSON"))?;
     let key = trust.role_key(release_trust::Role::BuildManifest, &selector.signer_key_id)?;
-    let message = format!(
-        "{SIGNATURE_DOMAIN}{}",
-        hex::encode(Sha256::digest(&manifest_bytes))
-    );
+    let signed_json_sha256 = Sha256::digest(&manifest_bytes);
+    let message = format!("{SIGNATURE_DOMAIN}{}", hex::encode(&signed_json_sha256));
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
         .verify(message.as_bytes(), &signature)
         .map_err(|_| IntegrityFailure::BadSignature)?;
-    let manifest: BuildManifest =
+    let mut manifest: BuildManifest =
         serde_json::from_slice(&manifest_bytes).map_err(|_| malformed("manifest fields"))?;
+    manifest.signed_json_sha256 = signed_json_sha256.into();
     if manifest.signer_key_id != selector.signer_key_id {
         return Err(malformed("signer_key_id"));
     }
@@ -373,8 +422,7 @@ fn validate_shape(manifest: &BuildManifest, v3: bool) -> Result<(), IntegrityFai
     }
     let mut seen = Vec::new();
     for module in &manifest.modules {
-        if !PLATFORMS.contains(&module.platform.as_str())
-            || !ARCHES.contains(&module.arch.as_str())
+        if !supported_module_target(&module.platform, &module.arch)
             || !is_sha256_id(&module.measurement)
         {
             return malformed("module entry");
@@ -385,90 +433,102 @@ fn validate_shape(manifest: &BuildManifest, v3: bool) -> Result<(), IntegrityFai
         }
         seen.push(key);
     }
-    let identity = &manifest.package_identity;
+    validate_identity_shape(&manifest.package_identity)
+}
+
+fn validate_identity_shape(identity: &PackageIdentity) -> Result<(), IntegrityFailure> {
     if !identity
         .android_signing_cert_sha256
         .iter()
         .all(|d| is_lower_hex(d, 64))
-        || !identity.apple_team_ids.iter().all(|t| {
-            t.len() == 10
-                && t.bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        })
+        || !identity
+            .apple_team_ids
+            .iter()
+            .all(|team| crate::package_identity::valid_macos_team_id(team))
         || identity
             .windows_signing_cert_sha256
             .as_ref()
             .is_some_and(|list| list.is_empty() || !list.iter().all(|d| is_lower_hex(d, 64)))
     {
-        return malformed("package identity");
+        return Err(IntegrityFailure::ManifestMalformed(
+            "package identity".into(),
+        ));
     }
     Ok(())
 }
 
 /// What the platform reports about the running installation.
-pub trait Observer {
+trait Observer {
     fn running_module(&self) -> Result<RunningModule, MeasureError>;
-    /// Signer certificate digests of the installed Android package.
     fn android_signers(&self) -> Result<Vec<String>, String>;
-    /// Team identifier of the running macOS process, after checking its
-    /// code signature.
-    fn apple_team_id(&self) -> Result<Option<String>, String>;
-    /// Leaf certificate digests of the Authenticode signer of the loaded
-    /// Windows engine module `module` (whose bytes must still measure to
-    /// its measurement).
+    fn apple_team_id(&self) -> Result<Option<String>, IntegrityFailure>;
     fn windows_signers(&self, module: &RunningModule) -> Result<Vec<String>, String>;
+    fn linux_deployment(
+        &self,
+        source: &ManifestSource,
+        manifest: &BuildManifest,
+    ) -> Result<(), IntegrityFailure>;
 }
 
-/// The real platform observer.
-pub struct PlatformObserver<'a> {
-    /// On Android, the installed APK directory (`UpdateConfig::libapp_path`).
-    pub install_dir: &'a Path,
-}
+struct PlatformObserver;
 
-impl Observer for PlatformObserver<'_> {
+impl Observer for PlatformObserver {
     fn running_module(&self) -> Result<RunningModule, MeasureError> {
-        // The loaded module does not change during the process; measure once.
         static MEASURED: std::sync::OnceLock<Result<RunningModule, MeasureError>> =
             std::sync::OnceLock::new();
         MEASURED.get_or_init(measure_running_module).clone()
     }
 
     fn android_signers(&self) -> Result<Vec<String>, String> {
-        // Read once; the digest comes from the bytes read.
-        let apk = std::fs::read(self.install_dir.join("base.apk")).map_err(|e| e.to_string())?;
-        crate::package_identity::apk_signer_certificate_digests(&apk)
+        #[cfg(target_os = "android")]
+        return crate::package_identity::android_signers();
+        #[cfg(not(target_os = "android"))]
+        Err("unsupported".into())
     }
 
-    fn apple_team_id(&self) -> Result<Option<String>, String> {
+    fn apple_team_id(&self) -> Result<Option<String>, IntegrityFailure> {
         #[cfg(target_os = "macos")]
         return crate::package_identity::macos_running_team_id();
         #[cfg(not(target_os = "macos"))]
-        Err("unsupported".to_string())
+        Err(IntegrityFailure::PackageIdentityUnsupported)
     }
 
     fn windows_signers(&self, module: &RunningModule) -> Result<Vec<String>, String> {
         #[cfg(target_os = "windows")]
         return crate::package_identity::windows_module_signers(
-            Path::new(&module.path),
+            std::path::Path::new(&module.path),
             &module.measurement,
         );
         #[cfg(not(target_os = "windows"))]
         {
             let _ = module;
-            Err("unsupported".to_string())
+            Err("unsupported".into())
+        }
+    }
+
+    fn linux_deployment(
+        &self,
+        source: &ManifestSource,
+        manifest: &BuildManifest,
+    ) -> Result<(), IntegrityFailure> {
+        #[cfg(target_os = "linux")]
+        return crate::package_identity::linux_deployment::check(
+            &source.yaml_sha256,
+            &manifest.signed_json_sha256,
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (source, manifest);
+            Err(IntegrityFailure::PackageIdentityUnsupported)
         }
     }
 }
 
-/// The gate. `platform`/`arch` are the updater's `current_platform()` and
-/// `current_arch()`; tests pass others to exercise each platform's rules.
-pub fn evaluate(
+/// Authenticates the manifest and raw configuration before YAML parsing.
+pub(crate) fn authenticate(
     policy: &CompiledPolicy,
     source: &ManifestSource,
-    platform: &str,
-    arch: &str,
-    observer: &dyn Observer,
-) -> Result<(), IntegrityFailure> {
+) -> Result<BuildManifest, IntegrityFailure> {
     if let Some(problem) = source.problem {
         return Err(IntegrityFailure::ManifestMalformed(problem.to_string()));
     }
@@ -502,9 +562,100 @@ pub fn evaluate(
         return Err(IntegrityFailure::ConfigDigestMismatch);
     }
 
-    // Every platform binds its engine module. Android has done so since P6
-    // (contract §12): flutter_tools measures the `libflutter.so` that Gradle
-    // resolves from Maven and packages.
+    Ok(manifest)
+}
+
+#[derive(Clone, Copy)]
+enum DeploymentTrust {
+    Android,
+    Macos,
+    Windows,
+    Ios,
+    Linux,
+    DevelopmentFixture,
+}
+
+impl DeploymentTrust {
+    fn for_platform(platform: &str) -> Option<(Self, &'static str)> {
+        match platform {
+            "android" => Some((Self::Android, "android-installed-signers")),
+            "macos" => Some((Self::Macos, "macos-team")),
+            "windows" => Some((Self::Windows, "windows-authenticode-engine")),
+            "ios" => Some((Self::Ios, "ios-signed-distribution")),
+            "linux" => Some((Self::Linux, "linux-protected-deployment")),
+            _ => None,
+        }
+    }
+
+    fn validate(
+        platform: &str,
+        declaration: Option<&str>,
+        development_exceptions: bool,
+        identity: &PackageIdentity,
+    ) -> Result<Self, IntegrityFailure> {
+        let declaration = declaration.ok_or(IntegrityFailure::DeploymentTrustMissing)?;
+        let (target, expected) =
+            Self::for_platform(platform).ok_or(IntegrityFailure::PackageIdentityUnsupported)?;
+        let trust = match declaration {
+            "development-fixture" if development_exceptions => Self::DevelopmentFixture,
+            value if value == expected => target,
+            _ => return Err(IntegrityFailure::DeploymentTrustInvalid),
+        };
+        let present = (
+            !identity.android_signing_cert_sha256.is_empty(),
+            !identity.apple_team_ids.is_empty(),
+            identity.windows_signing_cert_sha256.is_some(),
+        );
+        let required = (
+            matches!(trust, Self::Android),
+            matches!(trust, Self::Macos),
+            matches!(trust, Self::Windows),
+        );
+        if present != required {
+            return Err(IntegrityFailure::DeploymentTrustInvalid);
+        }
+        Ok(trust)
+    }
+}
+
+pub(crate) fn check_deployment(
+    policy: &CompiledPolicy,
+    source: &ManifestSource,
+    manifest: &BuildManifest,
+    declaration: Option<&str>,
+) -> Result<(), IntegrityFailure> {
+    let platform = crate::config::current_platform();
+    let arch = crate::config::current_arch();
+    #[cfg(test)]
+    if tests::uses_synthetic_deployment(policy) {
+        return check_observed_deployment(
+            source,
+            manifest,
+            declaration,
+            platform,
+            arch,
+            &tests::SyntheticDeployment,
+        );
+    }
+    let _ = policy;
+    check_observed_deployment(
+        source,
+        manifest,
+        declaration,
+        platform,
+        arch,
+        &PlatformObserver,
+    )
+}
+
+fn check_observed_deployment(
+    source: &ManifestSource,
+    manifest: &BuildManifest,
+    declaration: Option<&str>,
+    platform: &str,
+    arch: &str,
+    observer: &dyn Observer,
+) -> Result<(), IntegrityFailure> {
     let entry = manifest
         .modules
         .iter()
@@ -518,92 +669,60 @@ pub fn evaluate(
     }
 
     let identity = &manifest.package_identity;
-    match platform {
-        "android" if !identity.android_signing_cert_sha256.is_empty() => {
-            let signers = observer
-                .android_signers()
-                .map_err(IntegrityFailure::PackageIdentityUnavailable)?;
-            if signers.is_empty()
-                || !signers
-                    .iter()
-                    .all(|s| identity.android_signing_cert_sha256.contains(s))
-            {
-                return Err(IntegrityFailure::PackageIdentityMismatch);
-            }
+    let trust = DeploymentTrust::validate(
+        platform,
+        declaration,
+        manifest.development_exceptions,
+        identity,
+    )?;
+    match trust {
+        DeploymentTrust::Android => require_allowed_signers(
+            observer.android_signers(),
+            &identity.android_signing_cert_sha256,
+        ),
+        DeploymentTrust::Macos => match observer.apple_team_id()? {
+            Some(team) if identity.apple_team_ids.contains(&team) => Ok(()),
+            _ => Err(IntegrityFailure::PackageIdentityMismatch),
+        },
+        DeploymentTrust::Windows => require_allowed_signers(
+            observer.windows_signers(&running),
+            identity.windows_signers(),
+        ),
+        DeploymentTrust::Linux => observer.linux_deployment(source, manifest),
+        DeploymentTrust::Ios if cfg!(all(target_os = "ios", target_abi = "sim")) => {
+            Err(IntegrityFailure::PackageIdentityUnsupported)
         }
-        "macos" if !identity.apple_team_ids.is_empty() => {
-            match observer
-                .apple_team_id()
-                .map_err(IntegrityFailure::PackageIdentityUnavailable)?
-            {
-                Some(team) if identity.apple_team_ids.contains(&team) => {}
-                _ => return Err(IntegrityFailure::PackageIdentityMismatch),
-            }
-        }
-        "windows" if !identity.windows_signers().is_empty() => {
-            let signers = observer
-                .windows_signers(&running)
-                .map_err(IntegrityFailure::PackageIdentityUnavailable)?;
-            if signers.is_empty()
-                || !signers
-                    .iter()
-                    .all(|s| identity.windows_signers().contains(s))
-            {
-                return Err(IntegrityFailure::PackageIdentityMismatch);
-            }
-        }
-        // A declared identity that this platform cannot verify fails closed.
-        "ios" if !identity.apple_team_ids.is_empty() => {
-            return Err(IntegrityFailure::PackageIdentityUnsupported)
-        }
-        _ => {}
+        DeploymentTrust::Ios | DeploymentTrust::DevelopmentFixture => Ok(()),
+    }
+}
+
+fn require_allowed_signers(
+    observed: Result<Vec<String>, String>,
+    permitted: &[String],
+) -> Result<(), IntegrityFailure> {
+    let signers = observed.map_err(IntegrityFailure::PackageIdentityUnavailable)?;
+    if signers.is_empty() {
+        return Err(IntegrityFailure::PackageIdentityUnavailable(
+            "empty signer set".into(),
+        ));
+    }
+    if !signers.iter().all(|signer| permitted.contains(signer)) {
+        return Err(IntegrityFailure::PackageIdentityMismatch);
     }
     Ok(())
 }
 
-static STATUS: std::sync::Mutex<&'static str> = std::sync::Mutex::new("not_checked");
-
-/// The last gate result in this process: `not_checked` (legacy, or before
-/// initialization), `ok`, or an [`IntegrityFailure::code`].
-pub fn status() -> &'static str {
-    *STATUS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Runs the gate for a hardened policy and records the typed result.
-/// Legacy policies return immediately and leave the status `not_checked`.
-pub fn check(
+#[cfg(test)]
+fn evaluate(
     policy: &CompiledPolicy,
     source: &ManifestSource,
-    install_dir: &Path,
+    platform: &str,
+    arch: &str,
+    observer: &dyn Observer,
 ) -> Result<(), IntegrityFailure> {
-    if !policy.is_hardened() {
-        return Ok(());
-    }
-    let started = std::time::Instant::now();
-    let result = evaluate(
-        policy,
-        source,
-        crate::config::current_platform(),
-        crate::config::current_arch(),
-        &PlatformObserver { install_dir },
-    );
-    // Startup cost of the gate (P6 measurement): a monotonic duration, never
-    // a wall-clock reading, logged in a stable form the device runbooks parse.
-    let micros = started.elapsed().as_micros();
-    *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = match &result {
-        Ok(()) => "ok",
-        Err(failure) => failure.code(),
-    };
-    match &result {
-        Ok(()) => shorebird_info!("Integrity check passed ({} us)", micros),
-        Err(failure) => shorebird_error!(
-            "{} ({} us). Patches and protected keys are disabled; the bundled \
-             release runs. Reinstall the app from its original source.",
-            failure,
-            micros
-        ),
-    }
-    result
+    let manifest = authenticate(policy, source)?;
+    let declaration = DeploymentTrust::for_platform(platform).map(|(_, value)| value);
+    check_observed_deployment(source, &manifest, declaration, platform, arch, observer)
 }
 
 #[cfg(test)]
@@ -713,19 +832,25 @@ pub(crate) mod tests {
     /// A YAML exactly as a hardened build writes it, bound to the module
     /// this test process actually runs from.
     pub fn signed_yaml(config: &str) -> String {
-        let measurement = PlatformObserver {
-            install_dir: Path::new("."),
-        }
-        .running_module()
-        .unwrap()
-        .measurement;
+        let measurement = PlatformObserver.running_module().unwrap().measurement;
         let modules = module_entry(
             crate::config::current_platform(),
             crate::config::current_arch(),
             &measurement,
         );
-        let config = format!("{config}\n");
-        let manifest = manifest_json(&config, &modules, NO_IDENTITY);
+        let (_, declaration) = DeploymentTrust::for_platform(crate::config::current_platform())
+            .expect("test host platform");
+        let declaration = if config
+            .lines()
+            .any(|line| line.starts_with("deployment_trust:"))
+        {
+            String::new()
+        } else {
+            format!("deployment_trust: {declaration}\n")
+        };
+        let config = format!("{config}\n{declaration}");
+        let identity = synthetic_identity();
+        let manifest = manifest_json(&config, &modules, &identity);
         format!("{config}{MANIFEST_KEY}: {}\n", token(&SEED, &manifest))
     }
 
@@ -777,10 +902,58 @@ pub(crate) mod tests {
         format!("{head}{MANIFEST_KEY}: {}\n", v3_token(&SEED, &manifest))
     }
 
+    pub(crate) fn uses_synthetic_deployment(policy: &CompiledPolicy) -> bool {
+        policy.release_root == hardened_with_key().release_root
+    }
+
+    fn synthetic_identity() -> String {
+        match crate::config::current_platform() {
+            "android" => format!(
+                r#"{{"android_signing_cert_sha256":["{}"],"apple_team_ids":[]}}"#,
+                "aa".repeat(32)
+            ),
+            "macos" => {
+                r#"{"android_signing_cert_sha256":[],"apple_team_ids":["ABCDE12345"]}"#.into()
+            }
+            "windows" => windows_identity(&format!(r#"["{}"]"#, "dd".repeat(32))),
+            _ => NO_IDENTITY.into(),
+        }
+    }
+
+    /// OS identities for the synthetic test root. The same module used by
+    /// the OS adapter is still measured in runtime-admission tests.
+    pub(super) struct SyntheticDeployment;
+
+    impl Observer for SyntheticDeployment {
+        fn running_module(&self) -> Result<RunningModule, MeasureError> {
+            PlatformObserver.running_module()
+        }
+
+        fn android_signers(&self) -> Result<Vec<String>, String> {
+            Ok(vec!["aa".repeat(32)])
+        }
+
+        fn apple_team_id(&self) -> Result<Option<String>, IntegrityFailure> {
+            Ok(Some("ABCDE12345".into()))
+        }
+
+        fn windows_signers(&self, _module: &RunningModule) -> Result<Vec<String>, String> {
+            Ok(vec!["dd".repeat(32)])
+        }
+
+        fn linux_deployment(
+            &self,
+            _source: &ManifestSource,
+            _manifest: &BuildManifest,
+        ) -> Result<(), IntegrityFailure> {
+            Ok(())
+        }
+    }
+
     struct Fake {
         module: Result<RunningModule, MeasureError>,
         signers: Result<Vec<String>, String>,
-        team: Result<Option<String>, String>,
+        team: Result<Option<String>, IntegrityFailure>,
         windows: Result<Vec<String>, String>,
     }
 
@@ -808,7 +981,7 @@ pub(crate) mod tests {
         fn android_signers(&self) -> Result<Vec<String>, String> {
             self.signers.clone()
         }
-        fn apple_team_id(&self) -> Result<Option<String>, String> {
+        fn apple_team_id(&self) -> Result<Option<String>, IntegrityFailure> {
             self.team.clone()
         }
         fn windows_signers(&self, module: &RunningModule) -> Result<Vec<String>, String> {
@@ -817,6 +990,14 @@ pub(crate) mod tests {
                 "signer read for another module"
             );
             self.windows.clone()
+        }
+
+        fn linux_deployment(
+            &self,
+            _source: &ManifestSource,
+            _manifest: &BuildManifest,
+        ) -> Result<(), IntegrityFailure> {
+            Ok(())
         }
     }
 
@@ -852,7 +1033,7 @@ pub(crate) mod tests {
     #[test]
     fn accepts_the_build_output() {
         assert_eq!(run(&linux_text(), "linux", "x86_64", &Fake::new()), Ok(()));
-        // Java's line reader re-adds the final newline; both forms verify.
+        // The final newline after the manifest token is optional.
         let text = linux_text();
         assert_eq!(
             run(text.trim_end_matches('\n'), "linux", "x86_64", &Fake::new()),
@@ -1066,7 +1247,7 @@ pub(crate) mod tests {
         let android = build(
             &config(),
             &module_entry("android", "aarch64", MEASUREMENT),
-            NO_IDENTITY,
+            &android_identity(&["aa".repeat(32)]),
             &SEED,
         );
         assert!(matches!(
@@ -1074,7 +1255,6 @@ pub(crate) mod tests {
             Err(IntegrityFailure::ModuleUnmeasurable(_))
         ));
         assert_eq!(run(&android, "android", "aarch64", &Fake::new()), Ok(()));
-        // An entry for another ABI does not bind this one.
         assert_eq!(
             run(&android, "android", "x86_64", &Fake::new()),
             Err(IntegrityFailure::ModuleUnbound)
@@ -1089,62 +1269,173 @@ pub(crate) mod tests {
         );
     }
 
+    fn android_identity(pins: &[String]) -> String {
+        format!(
+            r#"{{"android_signing_cert_sha256":{},"apple_team_ids":[]}}"#,
+            serde_json::to_string(pins).unwrap()
+        )
+    }
+
     #[test]
-    fn package_identity_rejects_a_re_signed_package() {
-        let fake = Fake::new();
-        let ours = "aa".repeat(32);
-        let identity = format!(
-            "{{\"android_signing_cert_sha256\":[\"{ours}\",\"{}\"],\"apple_team_ids\":[\"ABCDE12345\"]}}",
-            "bb".repeat(32)
+    fn android_requires_every_current_signer_and_accepts_rotation() {
+        let original = "aa".repeat(32);
+        let rotated = "bb".repeat(32);
+        let text = build(
+            &config(),
+            &module_entry("android", "aarch64", MEASUREMENT),
+            &android_identity(&[original.clone(), rotated.clone()]),
+            &SEED,
         );
+        let mut fake = Fake::new();
+        assert_eq!(run(&text, "android", "aarch64", &fake), Ok(()));
+        fake.signers = Ok(vec![rotated.clone()]);
+        assert_eq!(run(&text, "android", "aarch64", &fake), Ok(()));
+        fake.signers = Ok(vec![rotated, original.clone()]);
+        assert_eq!(run(&text, "android", "aarch64", &fake), Ok(()));
+        fake.signers = Ok(vec![original, "cc".repeat(32)]);
+        assert_eq!(
+            run(&text, "android", "aarch64", &fake),
+            Err(IntegrityFailure::PackageIdentityMismatch)
+        );
+        for unavailable in [Ok(vec![]), Err("missing".into()), Err("conflicting".into())] {
+            fake.signers = unavailable;
+            assert!(matches!(
+                run(&text, "android", "aarch64", &fake),
+                Err(IntegrityFailure::PackageIdentityUnavailable(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn macos_requires_an_allowed_verified_team() {
+        let mut fake = Fake::new();
+        let identity = r#"{"android_signing_cert_sha256":[],"apple_team_ids":["ABCDE12345"]}"#;
+        let text = build(
+            &config(),
+            &module_entry("macos", "aarch64", MEASUREMENT),
+            identity,
+            &SEED,
+        );
+        assert_eq!(run(&text, "macos", "aarch64", &fake), Ok(()));
+        for wrong in [None, Some("ZZZZZ99999".into())] {
+            fake.team = Ok(wrong);
+            assert_eq!(
+                run(&text, "macos", "aarch64", &fake),
+                Err(IntegrityFailure::PackageIdentityMismatch)
+            );
+        }
+        fake.team = Err(IntegrityFailure::PackageIdentityMismatch);
+        assert_eq!(
+            run(&text, "macos", "aarch64", &fake),
+            Err(IntegrityFailure::PackageIdentityMismatch)
+        );
+        fake.team = Err(IntegrityFailure::PackageIdentityUnavailable(
+            "invalid".into(),
+        ));
+        assert!(matches!(
+            run(&text, "macos", "aarch64", &fake),
+            Err(IntegrityFailure::PackageIdentityUnavailable(_))
+        ));
+    }
+
+    #[test]
+    fn signed_deployment_declaration_is_required_and_target_specific() {
+        let module = module_entry("linux", "x86_64", MEASUREMENT);
+        for (line, expected) in [
+            ("", Err(IntegrityFailure::DeploymentTrustMissing)),
+            (
+                "deployment_trust: ios-signed-distribution\n",
+                Err(IntegrityFailure::DeploymentTrustInvalid),
+            ),
+            (
+                "deployment_trust: development-fixture\n",
+                Err(IntegrityFailure::DeploymentTrustInvalid),
+            ),
+            ("deployment_trust: linux-protected-deployment\n", Ok(())),
+        ] {
+            let text = build(&format!("{}{line}", config()), &module, NO_IDENTITY, &SEED);
+            let source = split_source(&text);
+            let manifest = authenticate(&hardened_with_key(), &source).unwrap();
+            let yaml = crate::yaml::YamlConfig::from_yaml(&text).unwrap();
+            assert_eq!(
+                check_observed_deployment(
+                    &source,
+                    &manifest,
+                    yaml.deployment_trust.as_deref(),
+                    "linux",
+                    "x86_64",
+                    &Fake::new(),
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn deployment_trust_argument_matches_the_shared_fixture() {
+        #[derive(Deserialize)]
+        struct Case {
+            name: String,
+            platform: String,
+            declaration: serde_json::Value,
+            development_exceptions: bool,
+            package_identity: serde_json::Value,
+            valid: bool,
+        }
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/p3_deployment_trust.json");
+        let bytes = match std::fs::read(fixture) {
+            Ok(bytes) => bytes,
+            // The updater also has a standalone checkout.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("Shared deployment trust fixture requires the Shorebird workspace");
+                return;
+            }
+            Err(error) => panic!("Cannot read the shared deployment trust fixture ({error})"),
+        };
+        let cases: Vec<Case> = serde_json::from_slice(&bytes).unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let result = serde_json::from_value::<PackageIdentity>(case.package_identity)
+                .map_err(|_| IntegrityFailure::DeploymentTrustInvalid)
+                .and_then(|identity| {
+                    validate_identity_shape(&identity)?;
+                    DeploymentTrust::validate(
+                        &case.platform,
+                        case.declaration.as_str(),
+                        case.development_exceptions,
+                        &identity,
+                    )
+                });
+            assert_eq!(result.is_ok(), case.valid, "{}", case.name);
+        }
+    }
+
+    #[test]
+    fn verified_digest_covers_exact_manifest_json_bytes() {
+        let policy = hardened_with_key();
+        let json = manifest_json(&config(), "", NO_IDENTITY);
+        let other = format!("{json}\n");
+        for bytes in [json, other] {
+            let verified = verify_token(&policy, &token(&SEED, &bytes)).unwrap();
+            let expected: [u8; 32] = Sha256::digest(bytes.as_bytes()).into();
+            assert_eq!(verified.signed_json_sha256, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_platform_architecture_pair_is_malformed_even_alongside_current_module() {
         let modules = [
-            module_entry("macos", "aarch64", MEASUREMENT),
-            module_entry("ios", "aarch64", MEASUREMENT),
-            module_entry("android", "aarch64", MEASUREMENT),
+            module_entry("linux", "x86_64", MEASUREMENT),
+            module_entry("ios", "arm", MEASUREMENT),
         ]
         .join(",");
-        let text = build(&config(), &modules, &identity, &SEED);
-        assert_eq!(run(&text, "android", "aarch64", &fake), Ok(()));
-        assert_eq!(run(&text, "macos", "aarch64", &fake), Ok(()));
-        // Repacked and re-signed by someone else.
-        let mut resigned = Fake::new();
-        resigned.signers = Ok(vec!["cc".repeat(32)]);
-        resigned.team = Ok(Some("ZZZZZ99999".into()));
-        assert_eq!(
-            run(&text, "android", "aarch64", &resigned),
-            Err(IntegrityFailure::PackageIdentityMismatch)
-        );
-        assert_eq!(
-            run(&text, "macos", "aarch64", &resigned),
-            Err(IntegrityFailure::PackageIdentityMismatch)
-        );
-        // An extra unlisted signer alongside ours is also a mismatch.
-        resigned.signers = Ok(vec![ours, "cc".repeat(32)]);
-        assert_eq!(
-            run(&text, "android", "aarch64", &resigned),
-            Err(IntegrityFailure::PackageIdentityMismatch)
-        );
-        // Ad-hoc / unsigned, invalid signature, unreadable APK.
-        resigned.team = Ok(None);
-        assert_eq!(
-            run(&text, "macos", "aarch64", &resigned),
-            Err(IntegrityFailure::PackageIdentityMismatch)
-        );
-        resigned.team = Err("invalid".into());
-        resigned.signers = Err("missing".into());
+        let text = build(&config(), &modules, NO_IDENTITY, &SEED);
         assert!(matches!(
-            run(&text, "macos", "aarch64", &resigned),
-            Err(IntegrityFailure::PackageIdentityUnavailable(_))
+            authenticate(&hardened_with_key(), &split_source(&text)),
+            Err(IntegrityFailure::ManifestMalformed(_))
         ));
-        assert!(matches!(
-            run(&text, "android", "aarch64", &resigned),
-            Err(IntegrityFailure::PackageIdentityUnavailable(_))
-        ));
-        // iOS cannot verify a team ID: declaring one fails closed.
-        assert_eq!(
-            run(&text, "ios", "aarch64", &fake),
-            Err(IntegrityFailure::PackageIdentityUnsupported)
-        );
     }
 
     /// A manifest bound to the Windows x86_64 module with `identity`.
@@ -1180,10 +1471,10 @@ pub(crate) mod tests {
             Err(IntegrityFailure::PackageIdentityMismatch)
         );
         fake.windows = Ok(vec![]);
-        assert_eq!(
+        assert!(matches!(
             run(&text, "windows", "x86_64", &fake),
-            Err(IntegrityFailure::PackageIdentityMismatch)
-        );
+            Err(IntegrityFailure::PackageIdentityUnavailable(_))
+        ));
         // Unsigned, a broken signature, an untrusted chain, or a file that
         // differs from the loaded module: no identity can be established.
         fake.windows = Err("Authenticode verification failed (0x800b0100)".into());
@@ -1200,13 +1491,12 @@ pub(crate) mod tests {
             run(&text, "windows", "x86_64", &fake),
             Err(IntegrityFailure::ModuleMismatch)
         );
-        // Without a declaration the signer is never read (the Fake would
-        // fail its assertion), and other platforms ignore a Windows identity.
+        // Windows pins are required on Windows and forbidden on other targets.
         let mut unread = Fake::new();
         unread.windows = Err("must not be read".into());
         assert_eq!(
             run(&windows_text(NO_IDENTITY), "windows", "x86_64", &unread),
-            Ok(())
+            Err(IntegrityFailure::DeploymentTrustInvalid)
         );
         let linux = build(
             &config(),
@@ -1214,7 +1504,10 @@ pub(crate) mod tests {
             &windows_identity(&format!("[\"{ours}\"]")),
             &SEED,
         );
-        assert_eq!(run(&linux, "linux", "x86_64", &unread), Ok(()));
+        assert_eq!(
+            run(&linux, "linux", "x86_64", &unread),
+            Err(IntegrityFailure::DeploymentTrustInvalid)
+        );
     }
 
     #[test]
@@ -1279,24 +1572,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn android_adapter_reads_the_installed_apk() {
-        use crate::package_identity::tests::{apk_with_signers, digest};
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("base.apk"),
-            apk_with_signers(&[(0xf053_68c0, b"release cert")]),
-        )
-        .unwrap();
-        let observer = PlatformObserver {
-            install_dir: dir.path(),
-        };
-        assert_eq!(
-            observer.android_signers(),
-            Ok(vec![digest(b"release cert")])
-        );
-    }
-
-    #[test]
     fn verifies_the_bytes_it_parses() {
         // The digest and the parse come from one string: a YAML whose
         // signed prefix differs from what follows cannot pass, and the
@@ -1304,7 +1579,12 @@ pub(crate) mod tests {
         let text = linux_text();
         let source = split_source(&text);
         let parsed = crate::yaml::YamlConfig::from_yaml(&text).unwrap();
-        assert_eq!(parsed.build_manifest, source);
+        assert_eq!(
+            authenticate(&hardened_with_key(), &source)
+                .unwrap()
+                .config_sha256,
+            hex::encode(source.config_sha256)
+        );
         assert_eq!(
             parsed.base_url.as_deref(),
             Some("https://updates.example.com")
@@ -1318,9 +1598,7 @@ pub(crate) mod tests {
     #[test]
     fn real_module_binding_accepts_this_process_and_rejects_other_bytes() {
         let text = signed_hardened_yaml();
-        let observer = PlatformObserver {
-            install_dir: Path::new("."),
-        };
+        let observer = SyntheticDeployment;
         let platform = crate::config::current_platform();
         let arch = crate::config::current_arch();
         let source = split_source(&text);
@@ -1360,9 +1638,7 @@ pub(crate) mod tests {
         let measured = measure_running_module().unwrap();
         let measure_us = started.elapsed().as_micros();
         let text = signed_hardened_yaml();
-        let observer = PlatformObserver {
-            install_dir: Path::new("."),
-        };
+        let observer = SyntheticDeployment;
         let platform = crate::config::current_platform();
         let arch = crate::config::current_arch();
         let mut gate_us = Vec::new();
@@ -1663,15 +1939,6 @@ pub(crate) mod tests {
             Err(IntegrityFailure::PolicyMismatch(
                 "diversification_profile_id"
             ))
-        );
-    }
-
-    #[test]
-    fn legacy_never_runs_the_gate() {
-        let policy = CompiledPolicy::legacy();
-        assert_eq!(
-            check(&policy, &split_source("app_id: app"), Path::new(".")),
-            Ok(())
         );
     }
 

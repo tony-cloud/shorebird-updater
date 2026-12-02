@@ -39,10 +39,12 @@ impl NativeOptions {
                 "Verified memory capability unsupported on this platform"
             );
         }
-        if self.capability != 0 && crate::encrypted_patch::has_provider() {
+        if self.capability != 0
+            && (crate::encrypted_patch::has_provider() || crate::security::compiled().is_hardened())
+        {
             ensure!(
                 self.max_image_bytes > 0,
-                "Encrypted native mode requires a nonzero image budget"
+                "Native source requires a nonzero image budget"
             );
         }
         Ok(())
@@ -55,8 +57,10 @@ impl NativeOptions {
 }
 
 #[derive(PartialEq, Eq)]
-struct Initialization {
+pub(crate) struct Initialization {
     app: crate::AppConfig,
+    #[cfg(target_os = "linux")]
+    pub(crate) protected_original: Option<(u64, u64)>,
     yaml: String,
     callbacks: [usize; 4],
     provider: Option<usize>,
@@ -65,8 +69,8 @@ struct Initialization {
     scope: Option<crate::selection_v2::ReleaseScope>,
     baseline_callbacks: Option<[usize; 4]>,
 }
-static INITIALIZATION: Mutex<Option<Initialization>> = Mutex::new(None);
 
+#[cfg(test)]
 pub(crate) fn initialize(
     app: crate::AppConfig,
     callbacks: crate::c_api::engine::FileCallbacks,
@@ -76,6 +80,7 @@ pub(crate) fn initialize(
     initialize_with_scope(app, callbacks, yaml, options, None, None)
 }
 
+#[cfg(test)]
 pub(crate) fn initialize_with_scope(
     app: crate::AppConfig,
     callbacks: crate::c_api::engine::FileCallbacks,
@@ -84,14 +89,42 @@ pub(crate) fn initialize_with_scope(
     scope: Option<crate::selection_v2::ReleaseScope>,
     baseline_callbacks: Option<crate::c_api::engine::FileCallbacks>,
 ) -> Result<()> {
+    let installed = crate::admission::admit(yaml.as_bytes(), None)?;
+    initialize_admitted(
+        app,
+        callbacks,
+        yaml,
+        installed,
+        options,
+        scope,
+        baseline_callbacks,
+        true,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn initialize_admitted(
+    app: crate::AppConfig,
+    callbacks: crate::c_api::engine::FileCallbacks,
+    yaml: String,
+    installed: crate::admission::InstalledYaml,
+    options: NativeOptions,
+    scope: Option<crate::selection_v2::ReleaseScope>,
+    baseline_callbacks: Option<crate::c_api::engine::FileCallbacks>,
+    checked: bool,
+    host_probe: Option<&dyn Fn() -> Option<[u8; 32]>>,
+) -> Result<()> {
+    installed.require_route(scope.is_some())?;
     if scope.is_some() {
         crate::config::require_selection_v2_initialization();
     }
-    crate::logging::init_logging();
     options.validate()?;
     let identity = Initialization {
         app: app.clone(),
-        yaml: yaml.clone(),
+        #[cfg(target_os = "linux")]
+        protected_original: None,
+        yaml,
         callbacks: [
             callbacks.open as usize,
             callbacks.read as usize,
@@ -111,39 +144,30 @@ pub(crate) fn initialize_with_scope(
             ]
         }),
     };
-    let mut initialized = INITIALIZATION.lock().expect("Native init lock poisoned");
-    if let Some(prior) = initialized.as_ref() {
-        ensure!(
-            *prior == identity,
-            "Incompatible repeated native initialization"
-        );
-        return Ok(());
-    }
     // Resolve the same immutable base as legacy initialization. In test builds
     // Android's APK resolver is used by the existing updater tests as well.
     #[cfg(any(target_os = "android", test))]
     let path = crate::android::libapp_path_from_settings(&app.original_libapp_paths)?;
     #[cfg(not(any(target_os = "android", test)))]
     let path = crate::updater::libapp_path_from_settings(&app.original_libapp_paths)?;
-    let parsed = crate::yaml::YamlConfig::from_yaml(&yaml).map_err(anyhow::Error::msg)?;
     crate::config::set_config_with_binding(
         app,
         Box::new(crate::c_api::c_file::CFileProvider {
             file_callbacks: callbacks,
         }),
         path,
-        &parsed,
+        &installed,
         crate::network::NetworkHooks::default(),
         options,
-        true,
+        checked,
         scope,
         baseline_callbacks.map(|c| {
             Box::new(crate::c_api::c_file::CFileProvider { file_callbacks: c })
                 as Box<dyn crate::ExternalFileProvider>
         }),
-    )?;
-    *initialized = Some(identity);
-    Ok(())
+        Some(identity),
+        host_probe,
+    )
 }
 
 fn load_state(c: &UpdateConfig) -> Result<UpdaterState> {
@@ -159,6 +183,8 @@ struct Selection {
     id: u64,
     patch: Option<usize>,
     expected_state: Option<PatchState>,
+    #[cfg(any(shorebird_engine_static, test))]
+    sealed_delivery: Option<crate::network::Patch>,
     path: Option<PathBuf>,
     file: Option<File>,
     memory: Option<Arc<native_cache::VerifiedMemory>>,
@@ -180,6 +206,8 @@ impl Selection {
             id: next_id(),
             patch: None,
             expected_state: None,
+            #[cfg(any(shorebird_engine_static, test))]
+            sealed_delivery: None,
             path: None,
             file: None,
             memory: None,
@@ -236,11 +264,22 @@ fn duplicate(file: &File) -> Result<File> {
         Ok(file.try_clone()?)
     }
 }
+pub(crate) fn needs_immutable_native(config: &UpdateConfig) -> bool {
+    crate::security::compiled().is_hardened()
+        && (cfg!(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "windows"
+        )) || config.native_options.capability != 0)
+}
 pub(crate) fn needs_prepared_route(config: &UpdateConfig) -> Result<bool> {
     if config::launch_deferred() {
         return Ok(false);
     }
-    if config.selection_scope.is_some() || config.native_options.encrypted(config) {
+    if config.selection_scope.is_some()
+        || config.native_options.encrypted(config)
+        || needs_immutable_native(config)
+    {
         return Ok(true);
     }
     let state = load_state(config)?;
@@ -259,6 +298,7 @@ pub(crate) fn needs_prepared_route(config: &UpdateConfig) -> Result<bool> {
 /// Copied verified context of the immutable prepared source, never a newer
 /// next-boot grant that arrived after this process selected its content.
 pub(crate) fn selection_context_json(id: u64) -> Result<Option<String>> {
+    crate::admission::grant()?;
     let selection = SELECTION.lock().expect("Native selection lock poisoned");
     let source = selection.as_ref().context("No prepared source")?;
     ensure!(source.id == id, "Prepared source token mismatch");
@@ -306,15 +346,156 @@ pub(crate) fn selection_id() -> Option<u64> {
         .map(|s| s.id)
 }
 
-/// Only clone the already authenticated image. No key callback, allocation of
-/// image bytes or boot-state transition occurs while acquiring a lease.
+/// Revalidate the immutable loader input while holding the same selection,
+/// config and authorization guards used by begin(). PATH loaders supply the
+/// digest of their owned bytes. Sealed FD and memory leases bind the token.
+#[cfg(any(shorebird_engine_static, test))]
+pub(crate) fn commit_patch_source(identity: &[u8]) -> Result<bool> {
+    authenticated_patch_source(identity, PatchSourceAction::Commit)
+}
+
+#[cfg(any(shorebird_engine_static, test))]
+pub(crate) enum PatchSourceAction {
+    Validate,
+    Reject,
+    Commit,
+}
+
+#[cfg(any(shorebird_engine_static, test))]
+pub(crate) fn authenticated_patch_source(
+    identity: &[u8],
+    action: PatchSourceAction,
+) -> Result<bool> {
+    let mut selection = SELECTION.lock().expect("Native selection lock poisoned");
+    if let Some(same) = crate::admission::committed_patch(identity) {
+        return Ok(same && !matches!(action, PatchSourceAction::Reject));
+    }
+    config::with_config(|config| {
+        if crate::config::launch_deferred() {
+            return Ok(false);
+        }
+        crate::selection_v2::with_authority_guard(config, || {
+            let mut state = UpdaterState::load_readonly(
+                &config.storage_dir,
+                &config.download_dir,
+                &config.release_version,
+                config.patch_public_key.as_deref(),
+                config.patch_verification,
+            )?;
+            let current = state.next_boot_patch().context("No installed patch")?;
+            let digest = match identity {
+                [b'P', digest @ ..]
+                    if digest.len() == 32
+                        && selection.is_none()
+                        && config.selection_scope.is_none()
+                        && !config.native_options.encrypted(config)
+                        && !needs_immutable_native(config) =>
+                {
+                    Some(digest)
+                }
+                [b'S', rest @ ..] if rest.len() >= 8 => {
+                    let token = u64::from_be_bytes(rest[..8].try_into()?);
+                    let Some(source) = selection.as_ref() else {
+                        return Ok(false);
+                    };
+                    if source.id != token
+                        || source.patch != Some(current.number)
+                        || state.lifecycle().read_state(current.number) != source.expected_state
+                        || !authorization_current(config, source)
+                    {
+                        return Ok(false);
+                    }
+                    if source.path.is_some() {
+                        if rest.len() != 40 {
+                            return Ok(false);
+                        }
+                        Some(&rest[8..])
+                    } else {
+                        if rest.len() != 8 || (source.file.is_none() && source.memory.is_none()) {
+                            return Ok(false);
+                        }
+                        let signed = crate::response_auth::load_authenticated_boot_patch(
+                            config,
+                            current.number,
+                        )?;
+                        if source.sealed_delivery.as_ref() != Some(&signed) {
+                            return Ok(false);
+                        }
+                        None
+                    }
+                }
+                _ => return Ok(false),
+            };
+            if let Some(digest) = digest {
+                let hash = hex::encode(digest);
+                let Some(PatchState::Installed { signature, .. }) =
+                    state.lifecycle().read_state(current.number)
+                else {
+                    return Ok(false);
+                };
+                crate::cache::check_patch_signature(
+                    &hash,
+                    signature.as_deref(),
+                    config.patch_public_key.as_deref(),
+                )?;
+                if config.selection_scope.is_some()
+                    || config.patch_response_verification
+                        == crate::yaml::PatchResponseVerificationMode::Required
+                {
+                    let signed = crate::response_auth::load_authenticated_boot_patch(
+                        config,
+                        current.number,
+                    )?;
+                    if signed.hash != hash {
+                        return Ok(false);
+                    }
+                }
+            }
+            match action {
+                PatchSourceAction::Validate => {
+                    return crate::admission::staged_patch(identity, false, || Ok(()))
+                }
+                PatchSourceAction::Reject => {
+                    return crate::admission::staged_patch(identity, true, || {
+                        state.record_boot_failure_for_patch(current.number)?;
+                        let mut event = crate::updater::update_failure_event(
+                            config,
+                            state.client_id(),
+                            "interpreter_loader",
+                            current.number,
+                            &anyhow::anyhow!("Interpreter loader rejected the authenticated image"),
+                        );
+                        event.identifier = crate::events::EventType::PatchInstallFailure;
+                        event.failure_category = Some("corrupt_patch".to_owned());
+                        state.queue_event(event)
+                    })
+                }
+                PatchSourceAction::Commit => (),
+            }
+            crate::admission::freeze_source(false, identity, false, || {
+                state.record_boot_start_for_patch(current.number)?;
+                state.set_running_patch(Some(current.number));
+                config::begin_launch();
+                if identity[0] == b'S' {
+                    selection.as_mut().expect("Checked prepared source").begun = true;
+                }
+                Ok(())
+            })
+        })
+    })
+}
+
+/// Clone an already authenticated image for a caller-owned lease.
 pub(crate) fn acquire_memory(id: u64) -> Option<Arc<native_cache::VerifiedMemory>> {
-    SELECTION
-        .lock()
-        .expect("Native selection lock poisoned")
-        .as_ref()
-        .filter(|source| source.id == id)
-        .and_then(|source| source.memory.clone())
+    let selection = SELECTION.lock().expect("Native selection lock poisoned");
+    crate::admission::guarded(|| {
+        selection
+            .as_ref()
+            .filter(|s| s.id == id)
+            .and_then(|s| s.memory.clone())
+    })
+    .ok()
+    .flatten()
 }
 
 fn diagnostic(
@@ -397,51 +578,83 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
                 // authorization must invalidate this unbegun source, rather
                 // than relabel bytes/key resolution with a later descriptor.
                 let verified_selection = crate::selection_v2::boot_grant(&config)?;
-                if config.native_options.encrypted(&config) {
-                    let Some(PatchState::InstalledEncryptedTransportV1 {
-                        size,
-                        ciphertext_size,
-                        ..
-                    }) = state.as_ref()
-                    else {
-                        anyhow::bail!("Encrypted native mode refuses legacy executable state");
-                    };
-                    // Both authenticated metadata and ciphertext are checked
-                    // before calling the application-owned resolver.
+                if config.native_options.encrypted(&config) || needs_immutable_native(&config) {
+                    ensure!(
+                        config.native_options.capability != 0,
+                        native_cache::TransportUnavailable
+                    );
                     let patch =
                         crate::response_auth::load_authenticated_boot_patch(&config, number)
                             .context(crate::UpdateError::InvalidSignature)?;
-                    let path = native_cache::transport_path(&config, number);
-                    let actual = crate::encrypted_patch::validate_ciphertext(
-                        &config, &patch, &client_id, &path,
-                    )?;
-                    ensure!(
-                        actual == *ciphertext_size,
-                        "Installed ciphertext size mismatch"
-                    );
-                    ensure!(
-                        *size <= config.native_options.max_image_bytes,
-                        native_cache::ResourceLimit
-                    );
-                    let (file, memory, actual_size) = if config.native_options.capability == 2 {
-                        let memory = native_cache::reconstruct_memory(
-                            &config, &patch, &client_id, &path, *size,
+                    let (image, actual_size) = if config.native_options.encrypted(&config) {
+                        let Some(PatchState::InstalledEncryptedTransportV1 {
+                            size,
+                            ciphertext_size,
+                            ..
+                        }) = state.as_ref()
+                        else {
+                            anyhow::bail!("Encrypted native mode refuses legacy executable state");
+                        };
+                        let path = native_cache::transport_path(&config, number);
+                        let actual = crate::encrypted_patch::validate_ciphertext(
+                            &config, &patch, &client_id, &path,
                         )?;
-                        let actual_size = memory.bytes().len() as u64;
-                        (None, Some(Arc::new(memory)), actual_size)
+                        ensure!(
+                            actual == *ciphertext_size,
+                            "Installed ciphertext size mismatch"
+                        );
+                        ensure!(
+                            *size <= config.native_options.max_image_bytes,
+                            native_cache::ResourceLimit
+                        );
+                        if config.native_options.capability == 2 {
+                            let memory = native_cache::reconstruct_memory(
+                                &config, &patch, &client_id, &path, *size,
+                            )?;
+                            let count = memory.bytes().len() as u64;
+                            (native_cache::NativeImage::Memory(memory), count)
+                        } else {
+                            let file = native_cache::create_source()?;
+                            let (mut file, count) = native_cache::reconstruct(
+                                &config, &patch, &client_id, &path, file,
+                            )?;
+                            ensure!(count == *size, crate::UpdateError::CorruptPatch);
+                            native_cache::seal_and_verify(&mut file, &patch, count, &config)?;
+                            (native_cache::NativeImage::Sealed(file), count)
+                        }
                     } else {
-                        let file = native_cache::create_source()?;
-                        let (mut file, actual_size) =
-                            native_cache::reconstruct(&config, &patch, &client_id, &path, file)?;
-                        ensure!(actual_size == *size, crate::UpdateError::CorruptPatch);
-                        native_cache::seal_and_verify(&mut file, &patch, actual_size, &config)?;
-                        (Some(file), None, actual_size)
+                        let Some(PatchState::Installed { size, signature }) = state.as_ref() else {
+                            anyhow::bail!("Missing installed native image");
+                        };
+                        ensure!(
+                            patch.encryption.is_none(),
+                            native_cache::TransportUnavailable
+                        );
+                        ensure!(
+                            signature.is_some() && *signature == patch.hash_signature,
+                            crate::UpdateError::InvalidSignature
+                        );
+                        (
+                            native_cache::copy_installed_image(
+                                &config,
+                                &patch,
+                                &patch_info.path,
+                                *size,
+                            )?,
+                            *size,
+                        )
+                    };
+                    let (file, memory) = match image {
+                        native_cache::NativeImage::Sealed(file) => (Some(file), None),
+                        native_cache::NativeImage::Memory(memory) => (None, Some(Arc::new(memory))),
                     };
                     Ok(Selection {
                         verified_selection,
                         id: next_id(),
                         patch: Some(number),
                         expected_state: state.clone(),
+                        #[cfg(any(shorebird_engine_static, test))]
+                        sealed_delivery: Some(patch),
                         path: None,
                         file,
                         memory,
@@ -464,6 +677,8 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
                         id: next_id(),
                         patch: Some(number),
                         expected_state: state.clone(),
+                        #[cfg(any(shorebird_engine_static, test))]
+                        sealed_delivery: None,
                         path: Some(patch_info.path),
                         file: None,
                         memory: None,
@@ -473,6 +688,7 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
                     })
                 }
             })();
+            crate::admission::grant()?;
             match result {
                 Ok(source) => break source,
                 Err(_)
@@ -552,6 +768,7 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
         {
             let mut selection = SELECTION.lock().expect("Native selection lock poisoned");
             if selection.is_none() {
+                crate::admission::grant()?;
                 *selection = Some(Selection::base_for_config(&config));
             }
             export_source(&mut selection)
@@ -561,19 +778,21 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
 }
 
 fn export_source(selection: &mut Option<Selection>) -> Result<OwnedSource> {
-    let source = selection.as_ref().context("Missing process selection")?;
-    match source.owned() {
-        Ok(owned) => Ok(owned),
-        Err(error) if !source.begun => {
-            shorebird_error!(
-                "Could not duplicate native boot source; freezing BASE: {:#}",
-                error
-            );
-            *selection = Some(source.fallback_base());
-            selection.as_ref().unwrap().owned()
+    crate::admission::guarded(|| {
+        let source = selection.as_ref().context("Missing process selection")?;
+        match source.owned() {
+            Ok(owned) => Ok(owned),
+            Err(error) if !source.begun => {
+                shorebird_error!(
+                    "Could not duplicate native boot source; freezing BASE: {:#}",
+                    error
+                );
+                *selection = Some(source.fallback_base());
+                selection.as_ref().unwrap().owned()
+            }
+            Err(error) => Err(error), // A running process cannot switch code on FD exhaustion.
         }
-        Err(error) => Err(error), // A running process cannot switch code on FD exhaustion.
-    }
+    })?
 }
 
 pub(crate) fn begin(id: u64) -> Result<bool> {
@@ -600,6 +819,11 @@ pub(crate) fn begin(id: u64) -> Result<bool> {
                 {
                     return Ok(false);
                 }
+                // A hardened engine may stage bytes and resolve keys after this
+                // probe. Only the final grant for the owned source starts boot.
+                if crate::security::compiled().is_hardened() {
+                    return Ok(true);
+                }
                 state.record_boot_start_for_patch(number)?;
             }
             state.set_running_patch(source.patch);
@@ -610,11 +834,14 @@ pub(crate) fn begin(id: u64) -> Result<bool> {
         *selection = Some(source.fallback_base());
         return Ok(false);
     }
-    source.begun = true;
+    if source.patch.is_none() || !crate::security::compiled().is_hardened() {
+        source.begun = true;
+    }
     Ok(true)
 }
 
 pub(crate) fn abort(id: u64, failure: u32) -> Result<bool> {
+    crate::admission::grant()?;
     ensure!(failure <= 1, "Unknown prepared-source failure");
     let mut selection = SELECTION.lock().expect("Native selection lock poisoned");
     let source = selection.as_ref().context("No prepared source")?;
@@ -623,45 +850,68 @@ pub(crate) fn abort(id: u64, failure: u32) -> Result<bool> {
     }
     let number = source.patch;
     let expected_state = source.expected_state.clone();
-    // Freeze first even if bookkeeping fails. Never execute a refused source.
-    *selection = Some(source.fallback_base());
+    let fallback = source.fallback_base();
     config::with_config(|config| {
-        let mut state = load_state(config)?;
-        state.set_running_patch(None);
-        if let Some(number) = number {
-            if failure == 0 {
-                state.lifecycle_mut().abort_boot_retryable(number)?;
-            } else if state.lifecycle().read_state(number) == expected_state {
-                state.record_boot_failure_for_patch(number)?;
-            } else {
-                state.lifecycle_mut().abort_boot_retryable(number)?;
-            }
-            let error = anyhow::anyhow!(if failure == 0 {
-                "Native loader refused authenticated source"
-            } else {
-                "Native loader proved image invalid"
-            });
-            let mut event = crate::updater::update_failure_event(
-                config,
-                state.client_id(),
-                "native_loader",
-                number,
-                &error,
-            );
-            if failure == 1 {
-                event.identifier = crate::events::EventType::PatchInstallFailure;
-            }
-            event.failure_category = Some(
-                if failure == 0 {
-                    "native_loader_retryable"
+        crate::selection_v2::with_authority_guard(config, || {
+            let current_authority =
+                authorization_current(config, selection.as_ref().expect("Checked source"));
+            crate::admission::guarded(|| {
+                *selection = Some(fallback);
+                let mut state = if crate::security::compiled().is_hardened() {
+                    let mut state = UpdaterState::load_readonly(
+                        &config.storage_dir,
+                        &config.download_dir,
+                        &config.release_version,
+                        config.patch_public_key.as_deref(),
+                        config.patch_verification,
+                    )?;
+                    if config.selection_scope.is_some() {
+                        state.lifecycle_mut().enable_explicit_selection();
+                    }
+                    state
                 } else {
-                    "corrupt_patch"
+                    load_state(config)?
+                };
+                state.set_running_patch(None);
+                if let Some(number) = number {
+                    if failure == 0 {
+                        state.lifecycle_mut().abort_boot_retryable(number)?;
+                    } else if current_authority
+                        && state.next_boot_patch().is_some_and(|p| p.number == number)
+                        && state.lifecycle().read_state(number) == expected_state
+                    {
+                        state.record_boot_failure_for_patch(number)?;
+                    } else {
+                        state.lifecycle_mut().abort_boot_retryable(number)?;
+                    }
+                    let error = anyhow::anyhow!(if failure == 0 {
+                        "Native loader refused authenticated source"
+                    } else {
+                        "Native loader proved image invalid"
+                    });
+                    let mut event = crate::updater::update_failure_event(
+                        config,
+                        state.client_id(),
+                        "native_loader",
+                        number,
+                        &error,
+                    );
+                    if failure == 1 {
+                        event.identifier = crate::events::EventType::PatchInstallFailure;
+                    }
+                    event.failure_category = Some(
+                        if failure == 0 {
+                            "native_loader_retryable"
+                        } else {
+                            "corrupt_patch"
+                        }
+                        .to_owned(),
+                    );
+                    state.queue_event(event)?;
                 }
-                .to_owned(),
-            );
-            state.queue_event(event)?;
-        }
-        Ok(true)
+                Ok(true)
+            })?
+        })
     })
 }
 
@@ -688,7 +938,6 @@ where
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) fn reset() {
     *SELECTION.lock().expect("Native selection lock poisoned") = None;
-    *INITIALIZATION.lock().expect("Native init lock poisoned") = None;
 }
 
 #[cfg(test)]

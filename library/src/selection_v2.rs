@@ -10,7 +10,7 @@ use std::{
 };
 
 pub use crate::encrypted_patch::EncryptionMetadata;
-const MAX_JSON: usize = 64 * 1024;
+pub(crate) const MAX_JSON: usize = 64 * 1024;
 const MAX_TIME: u64 = 253402300799;
 
 // Unlike ordinary serde Option fields, nullable protocol members are required.
@@ -1424,6 +1424,7 @@ fn accept_check(
     )?;
     let candidate = verify_response(&response, &request, &scope, key)?;
     // Authorization commits before any content lookup, download or pointers.
+    crate::admission::grant()?;
     let (_, activation) = journal.accept(&candidate, &scope, key, crate::time::unix_timestamp())?;
     crate::updater::with_mut_state(|_| Ok(()))?; // Reconcile pointers from durable authority.
     Ok((candidate, activation, state.2))

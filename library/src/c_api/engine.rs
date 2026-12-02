@@ -18,7 +18,6 @@ use std::os::raw::c_char;
 use std::path::PathBuf;
 
 use super::{allocate_c_string, free_c_string, log_on_error, to_rust};
-use crate::c_api::c_file::CFileProvider;
 use crate::updater;
 
 /// Application-owned resolver for a 32-byte per-patch AES key. `key_id` and
@@ -136,6 +135,10 @@ fn to_rust_vector(
     c_array: *const *const libc::c_char,
     size: libc::c_int,
 ) -> anyhow::Result<Vec<String>> {
+    anyhow::ensure!(
+        (0..=1024).contains(&size) && (size == 0 || !c_array.is_null()),
+        "Invalid original path list"
+    );
     let mut result = Vec::new();
     for i in 0..size {
         let c_string = unsafe { *c_array.offset(i as isize) };
@@ -191,19 +194,19 @@ pub extern "C" fn shorebird_init(
     c_file_callbacks: FileCallbacks,
     c_yaml: *const libc::c_char,
 ) -> bool {
-    log_on_error(
-        || {
-            let config = app_config_from_c(c_params)?;
-            let file_provider = Box::new(CFileProvider {
-                file_callbacks: c_file_callbacks,
-            });
-            let yaml_string = to_rust(c_yaml)?;
-            updater::init(config, file_provider, &yaml_string)?;
-            Ok(true)
-        },
-        "initializing updater",
-        false,
-    )
+    initialize_call(c_yaml, false, None, |yaml, installed| {
+        crate::native_boot::initialize_admitted(
+            app_config_from_c(c_params)?,
+            c_file_callbacks,
+            yaml,
+            installed,
+            crate::native_boot::NativeOptions::default(),
+            None,
+            None,
+            false,
+            None,
+        )
+    })
 }
 
 /// The security profile compiled into this updater ("legacy", "hardened" or
@@ -231,10 +234,10 @@ fn security_profile_cstr(name: &str) -> &'static std::ffi::CStr {
 /// `IntegrityFailure::code`). The engine logs it when initialization fails.
 #[no_mangle]
 pub extern "C" fn shorebird_integrity_status() -> *const c_char {
-    integrity_status_cstr(crate::integrity::status()).as_ptr()
+    integrity_status_cstr(crate::admission::status()).as_ptr()
 }
 
-fn integrity_status_cstr(code: &str) -> &'static std::ffi::CStr {
+pub(super) fn integrity_status_cstr(code: &str) -> &'static std::ffi::CStr {
     match code {
         "ok" => c"ok",
         "manifest_missing" => c"manifest_missing",
@@ -249,17 +252,36 @@ fn integrity_status_cstr(code: &str) -> &'static std::ffi::CStr {
         "package_identity_unavailable" => c"package_identity_unavailable",
         "package_identity_mismatch" => c"package_identity_mismatch",
         "package_identity_unsupported" => c"package_identity_unsupported",
-        _ => c"not_checked",
+        "manifest_signer_revoked" => c"manifest_signer_revoked",
+        "manifest_signer_role" => c"manifest_signer_role",
+        "trust_root_missing" => c"trust_root_missing",
+        "trust_malformed" => c"trust_malformed",
+        "trust_unverified" => c"trust_unverified",
+        "trust_rollback" => c"trust_rollback",
+        "deployment_trust_missing" => c"deployment_trust_missing",
+        "deployment_trust_invalid" => c"deployment_trust_invalid",
+        "deployment_enrollment_missing" => c"deployment_enrollment_missing",
+        "deployment_enrollment_invalid" => c"deployment_enrollment_invalid",
+        "profile_mismatch" => c"profile_mismatch",
+        "policy_refused" => c"policy_refused",
+        "invalid_yaml" => c"invalid_yaml",
+        "configuration_refused" => c"configuration_refused",
+        "incompatible_init" => c"incompatible_init",
+        "not_checked" => c"not_checked",
+        _ => c"internal_error",
     }
 }
 
 /// Returns if the app should run the updater automatically on launch.
 #[no_mangle]
 pub extern "C" fn shorebird_should_auto_update() -> bool {
+    if crate::admission::grant().is_err() {
+        return false;
+    }
     log_on_error(
         updater::should_auto_update,
         "fetching update behavior",
-        true,
+        false,
     )
 }
 
@@ -283,7 +305,9 @@ pub extern "C" fn shorebird_validate_next_boot_patch() {
 pub extern "C" fn shorebird_next_boot_patch_path() -> *mut c_char {
     log_on_error(
         || {
-            if crate::config::with_config(|c| Ok(c.selection_scope.is_some()))? {
+            if crate::config::with_config(|c| {
+                Ok(c.selection_scope.is_some() || crate::native_boot::needs_immutable_native(c))
+            })? {
                 return Ok(std::ptr::null_mut());
             }
             let maybe_path = updater::with_state(|state| {
@@ -297,7 +321,7 @@ pub extern "C" fn shorebird_next_boot_patch_path() -> *mut c_char {
                     })
                     .map(|p| p.path))
             })?;
-            path_to_c_string(maybe_path)
+            crate::admission::guarded(|| path_to_c_string(maybe_path))?
         },
         "fetching next_boot_patch_path",
         std::ptr::null_mut(),
@@ -308,7 +332,9 @@ pub extern "C" fn shorebird_next_boot_patch_path() -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn shorebird_start_update_thread() {
     // The thread runs detached; nothing waits for it.
-    drop(updater::start_update_thread());
+    if crate::admission::grant().is_ok() {
+        drop(updater::start_update_thread());
+    }
 }
 
 /// Tell the updater that we're launching from what it told us was the
@@ -387,6 +413,83 @@ pub struct ShorebirdEngineOptions {
     pub max_native_image_bytes: u64,
 }
 
+unsafe fn bounded_c_bytes<'a>(ptr: *const c_char, limit: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() {
+        return None;
+    }
+    for length in 0..=limit {
+        if unsafe { *ptr.add(length) } == 0 {
+            return Some(unsafe { std::slice::from_raw_parts(ptr.cast(), length) });
+        }
+    }
+    None
+}
+
+// The public C initializers accept NUL-terminated strings. Copy at most the
+// raw-gate limit and never consult options, scope or previous identity first.
+fn initialize_call(
+    compiled_yaml: *const c_char,
+    v2: bool,
+    resource: crate::admission::MacResourceInput,
+    run: impl FnOnce(String, crate::admission::InstalledYaml) -> anyhow::Result<()>,
+) -> bool {
+    let result = (|| {
+        let bytes = if compiled_yaml.is_null() {
+            Vec::new()
+        } else {
+            unsafe { bounded_c_bytes(compiled_yaml, crate::admission::MAX_YAML_BYTES) }
+                .unwrap_or(&[0])
+                .to_vec()
+        };
+        let installed = crate::admission::admit_with_resource(&bytes, None, resource)?;
+        if v2 {
+            crate::config::require_selection_v2_initialization();
+        }
+        installed.require_route(v2)?;
+        let yaml = String::from_utf8(bytes)?;
+        run(yaml, installed)
+    })();
+    let code = match result {
+        Ok(()) => {
+            if crate::security::compiled().is_hardened() {
+                "ok"
+            } else {
+                "not_checked"
+            }
+        }
+        Err(ref error)
+            if matches!(
+                error.downcast_ref::<crate::InitError>(),
+                Some(crate::InitError::Incompatible)
+            ) =>
+        {
+            "incompatible_init"
+        }
+        Err(_) => "configuration_refused",
+    };
+    let recorded = crate::admission::record(code);
+    if result.is_err() || recorded != code {
+        shorebird_error!("Updater initialization refused ({})", recorded);
+        return false;
+    }
+    true
+}
+
+unsafe fn native_options(
+    options: *const ShorebirdEngineOptions,
+) -> anyhow::Result<crate::native_boot::NativeOptions> {
+    anyhow::ensure!(!options.is_null(), "Missing engine options");
+    anyhow::ensure!(
+        unsafe { (*options).struct_size } >= std::mem::size_of::<ShorebirdEngineOptions>(),
+        "Truncated engine options"
+    );
+    let options = unsafe { &*options };
+    Ok(crate::native_boot::NativeOptions {
+        capability: options.native_source_capability,
+        max_image_bytes: options.max_native_image_bytes,
+    })
+}
+
 /// Initialize atomically with source capability and cache migration. Identical
 /// successful repeated initialization preserves the immutable process selection.
 ///
@@ -399,28 +502,19 @@ pub unsafe extern "C" fn shorebird_init_with_options(
     compiled_yaml: *const c_char,
     options: *const ShorebirdEngineOptions,
 ) -> bool {
-    log_on_error(
-        || {
-            anyhow::ensure!(!options.is_null(), "Missing engine options");
-            anyhow::ensure!(
-                unsafe { (*options).struct_size } >= std::mem::size_of::<ShorebirdEngineOptions>(),
-                "Truncated engine options"
-            );
-            let options = unsafe { &*options };
-            crate::native_boot::initialize(
-                app_config_from_c(parameters)?,
-                base_callbacks,
-                to_rust(compiled_yaml)?,
-                crate::native_boot::NativeOptions {
-                    capability: options.native_source_capability,
-                    max_image_bytes: options.max_native_image_bytes,
-                },
-            )?;
-            Ok(true)
-        },
-        "initializing prepared native updater",
-        false,
-    )
+    initialize_call(compiled_yaml, false, None, |yaml, installed| {
+        crate::native_boot::initialize_admitted(
+            app_config_from_c(parameters)?,
+            base_callbacks,
+            yaml,
+            installed,
+            unsafe { native_options(options)? },
+            None,
+            None,
+            true,
+            None,
+        )
+    })
 }
 
 /// Opt into protocol 2 using a strict JSON ReleaseScope compiled into the host.
@@ -448,34 +542,75 @@ pub unsafe extern "C" fn shorebird_init_selection_v2(
     compiled_release_scope_json: *const c_char,
     release_baseline_callbacks: FileCallbacks,
 ) -> bool {
-    crate::config::require_selection_v2_initialization();
-    log_on_error(
-        || {
-            anyhow::ensure!(!options.is_null(), "Missing engine options");
-            anyhow::ensure!(
-                unsafe { (*options).struct_size } >= std::mem::size_of::<ShorebirdEngineOptions>(),
-                "Truncated engine options"
-            );
-            let options = unsafe { &*options };
-            let scope = crate::selection_v2::ReleaseScope::from_json(
-                to_rust(compiled_release_scope_json)?.as_bytes(),
-            )?;
-            crate::native_boot::initialize_with_scope(
-                app_config_from_c(parameters)?,
-                base_callbacks,
-                to_rust(compiled_yaml)?,
-                crate::native_boot::NativeOptions {
-                    capability: options.native_source_capability,
-                    max_image_bytes: options.max_native_image_bytes,
-                },
-                Some(scope),
-                Some(release_baseline_callbacks),
-            )?;
-            Ok(true)
-        },
-        "initializing v2 selection updater",
-        false,
-    )
+    unsafe {
+        initialize_checked(
+            parameters,
+            base_callbacks,
+            compiled_yaml,
+            options,
+            true,
+            compiled_release_scope_json,
+            release_baseline_callbacks,
+            None,
+            None,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn initialize_checked(
+    parameters: *const AppParameters,
+    base_callbacks: FileCallbacks,
+    compiled_yaml: *const c_char,
+    options: *const ShorebirdEngineOptions,
+    v2: bool,
+    compiled_release_scope_json: *const c_char,
+    release_baseline_callbacks: FileCallbacks,
+    host_probe: Option<&dyn Fn() -> Option<[u8; 32]>>,
+    resource: crate::admission::MacResourceInput,
+) -> bool {
+    initialize_call(compiled_yaml, v2, resource, |yaml, installed| {
+        let options = unsafe { native_options(options)? };
+        let scope = if v2 {
+            let scope_bytes = unsafe {
+                bounded_c_bytes(compiled_release_scope_json, crate::selection_v2::MAX_JSON)
+            };
+            #[cfg(target_os = "macos")]
+            if let Some(locator) = &installed.mac_resource {
+                let exact = crate::package_identity::verify_macos_scope_resource(
+                    &crate::security::compiled(),
+                    locator,
+                    scope_bytes,
+                )
+                .map_err(|failure| crate::admission::refuse(failure.code()))?;
+                anyhow::ensure!(
+                    exact,
+                    "Supplied scope does not match packaged release scope"
+                );
+            }
+            let scope_bytes =
+                scope_bytes.ok_or_else(|| anyhow::anyhow!("Missing or oversized release scope"))?;
+            let scope = crate::selection_v2::ReleaseScope::from_json(scope_bytes)?;
+            #[cfg(target_os = "linux")]
+            if installed.parsed.deployment_trust.as_deref() == Some("linux-protected-deployment") {
+                crate::integrity::check_linux_scope(&crate::security::compiled(), scope_bytes)?;
+            }
+            Some(scope)
+        } else {
+            None
+        };
+        crate::native_boot::initialize_admitted(
+            app_config_from_c(parameters)?,
+            base_callbacks,
+            yaml,
+            installed,
+            options,
+            scope,
+            v2.then_some(release_baseline_callbacks),
+            true,
+            host_probe,
+        )
+    })
 }
 
 /// Copy verified v2 descriptor/digest for the prepared source token. NULL for
@@ -487,7 +622,7 @@ pub unsafe extern "C" fn shorebird_init_selection_v2(
 pub extern "C" fn shorebird_boot_selection_context_json(token: u64) -> *mut c_char {
     log_on_error(
         || match crate::native_boot::selection_context_json(token)? {
-            Some(json) => allocate_c_string(&json),
+            Some(json) => crate::admission::guarded(|| allocate_c_string(&json))?,
             None => Ok(std::ptr::null_mut()),
         },
         "copying verified boot selection context",
@@ -549,48 +684,50 @@ pub unsafe extern "C" fn shorebird_prepare_boot_source(out: *mut ShorebirdBootSo
                 out.write(ShorebirdBootSource::empty());
             }
             let source = crate::native_boot::prepare()?;
-            let path = source
-                .path
-                .map(|path| {
-                    path.into_os_string()
-                        .into_string()
-                        .map_err(|_| anyhow::anyhow!("Native source path is not UTF-8"))
-                })
-                .transpose()?;
-            let path = path
-                .map(|path| allocate_c_string(&path))
-                .transpose()?
-                .unwrap_or(std::ptr::null_mut());
-            #[cfg(unix)]
-            let fd = {
-                use std::os::fd::IntoRawFd;
-                source.file.map(|file| file.into_raw_fd()).unwrap_or(-1)
-            };
-            #[cfg(not(unix))]
-            let fd = {
-                anyhow::ensure!(source.file.is_none(), "Native FD export unsupported");
-                -1
-            };
-            unsafe {
-                out.write(ShorebirdBootSource {
-                    struct_size: std::mem::size_of::<ShorebirdBootSource>(),
-                    kind: if source.memory.is_some() {
-                        3
-                    } else if fd >= 0 {
-                        2
-                    } else if !path.is_null() {
-                        1
-                    } else {
-                        0
-                    },
-                    selection_id: source.id,
-                    patch_number: source.patch.unwrap_or(0) as u64,
-                    image_size: source.size,
-                    fd,
-                    path,
-                });
-            }
-            Ok(true)
+            crate::admission::guarded(|| {
+                let path = source
+                    .path
+                    .map(|path| {
+                        path.into_os_string()
+                            .into_string()
+                            .map_err(|_| anyhow::anyhow!("Native source path is not UTF-8"))
+                    })
+                    .transpose()?;
+                let path = path
+                    .map(|path| allocate_c_string(&path))
+                    .transpose()?
+                    .unwrap_or(std::ptr::null_mut());
+                #[cfg(unix)]
+                let fd = {
+                    use std::os::fd::IntoRawFd;
+                    source.file.map(|file| file.into_raw_fd()).unwrap_or(-1)
+                };
+                #[cfg(not(unix))]
+                let fd = {
+                    anyhow::ensure!(source.file.is_none(), "Native FD export unsupported");
+                    -1
+                };
+                unsafe {
+                    out.write(ShorebirdBootSource {
+                        struct_size: std::mem::size_of::<ShorebirdBootSource>(),
+                        kind: if source.memory.is_some() {
+                            3
+                        } else if fd >= 0 {
+                            2
+                        } else if !path.is_null() {
+                            1
+                        } else {
+                            0
+                        },
+                        selection_id: source.id,
+                        patch_number: source.patch.unwrap_or(0) as u64,
+                        image_size: source.size,
+                        fd,
+                        path,
+                    });
+                }
+                Ok(true)
+            })?
         },
         "preparing native boot source",
         false,
@@ -667,14 +804,16 @@ pub unsafe extern "C" fn shorebird_acquire_boot_source_memory(
             let Some(memory) = crate::native_boot::acquire_memory(selection_id) else {
                 return Ok(false);
             };
-            let lease = ShorebirdBootMemory {
-                struct_size: std::mem::size_of::<ShorebirdBootMemory>(),
-                data: memory.bytes().as_ptr(),
-                length: memory.bytes().len() as u64,
-                private_owner: std::sync::Arc::into_raw(memory).cast_mut().cast(),
-            };
-            unsafe { out.write(lease) };
-            Ok(true)
+            crate::admission::guarded(|| {
+                let lease = ShorebirdBootMemory {
+                    struct_size: std::mem::size_of::<ShorebirdBootMemory>(),
+                    data: memory.bytes().as_ptr(),
+                    length: memory.bytes().len() as u64,
+                    private_owner: std::sync::Arc::into_raw(memory).cast_mut().cast(),
+                };
+                unsafe { out.write(lease) };
+                true
+            })
         },
         "acquiring native boot memory",
         false,
@@ -869,6 +1008,16 @@ mod native_source_tests {
             F::ManifestMissing,
             F::ManifestMalformed(String::new()),
             F::UntrustedSigner,
+            F::SignerRevoked,
+            F::SignerRole,
+            F::TrustRootMissing,
+            F::TrustMalformed(String::new()),
+            F::TrustUnverified("x"),
+            F::TrustRollback,
+            F::DeploymentTrustMissing,
+            F::DeploymentTrustInvalid,
+            F::DeploymentEnrollmentMissing,
+            F::DeploymentEnrollmentInvalid,
             F::BadSignature,
             F::PolicyMismatch("x"),
             F::ConfigDigestMismatch,
@@ -892,7 +1041,7 @@ mod native_source_tests {
             super::integrity_status_cstr("anything else")
                 .to_str()
                 .unwrap(),
-            "not_checked"
+            "internal_error"
         );
         assert!(!super::shorebird_integrity_status().is_null());
     }

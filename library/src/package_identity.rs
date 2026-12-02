@@ -1,229 +1,865 @@
-//! Platform package identity adapters (hardening stage P3, contract
-//! `docs/HARDENING_CONTRACTS.md` §9 in the workspace).
-//!
-//! | Platform | Adapter | Status |
-//! | --- | --- | --- |
-//! | Android | SHA-256 of each signer certificate in the installed `base.apk`'s APK Signature Scheme v3.1/v3/v2 block | implemented |
-//! | macOS | `SecCodeCheckValidity` of the running process, then its signing team identifier | implemented |
-//! | iOS | no public API exposes the running app's team identifier | unsupported |
-//! | Windows | Authenticode signer of the loaded module | unsupported (P6) |
-//! | Linux | none; deployment/OS trust (package manager, ownership) | unsupported |
-//!
-//! Trust assumption: the OS verified the package signature at install time
-//! and the installed package is read-only to the app and to other apps. The
-//! Android adapter therefore reads the signer certificates the OS verified
-//! without re-verifying the APK; it is not a substitute for that verification.
+//! OS-backed observations for installed package and deployment identities.
 
-/// Signer certificate digests (lowercase hex SHA-256 of the DER certificate)
-/// of an APK, from the strongest signature scheme block present.
-pub fn apk_signer_certificate_digests(apk: &[u8]) -> Result<Vec<String>, String> {
-    use sha2::{Digest, Sha256};
-    let pairs = apk_signing_block_pairs(apk)?;
-    // v3.1, v3, then v2: the OS verifies the newest scheme it supports, and
-    // every scheme block of one APK names the same current signer.
-    const SCHEMES: [u32; 3] = [0x1b93_ad61, 0xf053_68c0, 0x7109_871a];
-    let value = SCHEMES
-        .iter()
-        .find_map(|id| pairs.iter().find(|(pair, _)| pair == id).map(|(_, v)| *v))
-        .ok_or("APK has no v2/v3 signature scheme block")?;
-    let mut reader = LengthPrefixed::new(value);
-    let mut signers = LengthPrefixed::new(reader.next()?.ok_or("empty signer list")?);
-    if reader.next()?.is_some() {
-        return Err("trailing data after signer list".into());
+#[cfg(any(target_os = "android", test))]
+mod android {
+    pub(crate) const MAX_SIGNERS: usize = 32;
+
+    #[derive(Default)]
+    pub(super) enum Observation {
+        #[default]
+        Missing,
+        Current(Vec<[u8; 32]>),
+        Conflicting,
     }
-    let mut digests = Vec::new();
-    while let Some(signer) = signers.next()? {
-        let mut signer = LengthPrefixed::new(signer);
-        let signed_data = signer.next()?.ok_or("signer without signed data")?;
-        let mut signed_data = LengthPrefixed::new(signed_data);
-        signed_data.next()?.ok_or("signed data without digests")?;
-        let certificates = signed_data
-            .next()?
-            .ok_or("signed data without certificates")?;
-        let certificate = LengthPrefixed::new(certificates)
-            .next()?
-            .ok_or("signer without a certificate")?;
-        let digest = hex::encode(Sha256::digest(certificate));
-        if !digests.contains(&digest) {
-            digests.push(digest);
+
+    impl Observation {
+        pub(super) fn bind(&mut self, signers: &[[u8; 32]]) -> bool {
+            if signers.is_empty() || signers.len() > MAX_SIGNERS {
+                *self = Self::Conflicting;
+                return false;
+            }
+            let mut current = signers.to_vec();
+            current.sort_unstable();
+            current.dedup();
+            match self {
+                Self::Missing => *self = Self::Current(current),
+                Self::Current(existing) if *existing == current => {}
+                _ => {
+                    *self = Self::Conflicting;
+                    return false;
+                }
+            }
+            true
+        }
+
+        pub(super) fn signers(&self) -> Result<Vec<String>, String> {
+            match self {
+                Self::Missing => Err("installed Android signer set missing".into()),
+                Self::Current(signers) => Ok(signers.iter().map(hex::encode).collect()),
+                Self::Conflicting => {
+                    Err("installed Android signer set invalid or conflicting".into())
+                }
+            }
         }
     }
-    if digests.is_empty() {
-        return Err("APK has no signer".into());
-    }
-    Ok(digests)
+
+    #[cfg(target_os = "android")]
+    pub(super) static OBSERVED: std::sync::Mutex<Observation> =
+        std::sync::Mutex::new(Observation::Missing);
 }
 
-/// u32-length-prefixed records, as used throughout the APK signing block.
-struct LengthPrefixed<'a> {
-    rest: &'a [u8],
+#[cfg(target_os = "android")]
+pub(crate) use android::MAX_SIGNERS as MAX_ANDROID_SIGNERS;
+
+#[cfg(target_os = "android")]
+pub(crate) fn bind_android_signers(signers: &[[u8; 32]]) -> bool {
+    android::OBSERVED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .bind(signers)
 }
 
-impl<'a> LengthPrefixed<'a> {
-    fn new(rest: &'a [u8]) -> Self {
-        LengthPrefixed { rest }
-    }
-
-    fn next(&mut self) -> Result<Option<&'a [u8]>, String> {
-        if self.rest.is_empty() {
-            return Ok(None);
-        }
-        let len = self
-            .rest
-            .get(..4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
-            .ok_or("truncated length prefix")?;
-        let value = self
-            .rest
-            .get(4..4 + len)
-            .ok_or("length prefix exceeds its record")?;
-        self.rest = &self.rest[4 + len..];
-        Ok(Some(value))
-    }
+#[cfg(target_os = "android")]
+pub(crate) fn android_signers() -> Result<Vec<String>, String> {
+    android::OBSERVED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .signers()
 }
 
-/// The (id, value) pairs of the APK Signing Block that precedes the ZIP
-/// central directory.
-fn apk_signing_block_pairs(apk: &[u8]) -> Result<Vec<(u32, &[u8])>, String> {
-    const EOCD: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
-    const MAGIC: &[u8; 16] = b"APK Sig Block 42";
-    if apk.len() < 22 {
-        return Err("no ZIP end of central directory".into());
-    }
-    let search_from = apk.len().saturating_sub(22 + 0xffff);
-    let eocd = (search_from..=apk.len().saturating_sub(22))
-        .rev()
-        .find(|&at| {
-            apk[at..at + 4] == EOCD
-                && at + 22 + u16::from_le_bytes([apk[at + 20], apk[at + 21]]) as usize == apk.len()
-        })
-        .ok_or("no ZIP end of central directory")?;
-    let central_directory =
-        u32::from_le_bytes(apk[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
-    if central_directory == 0xffff_ffff || central_directory < 32 || central_directory > eocd {
-        return Err("no APK signing block".into());
-    }
-    if &apk[central_directory - 16..central_directory] != MAGIC {
-        return Err("no APK signing block".into());
-    }
-    let size = u64::from_le_bytes(
-        apk[central_directory - 24..central_directory - 16]
-            .try_into()
-            .unwrap(),
-    );
-    let size = usize::try_from(size).map_err(|_| "APK signing block too large")?;
-    let start = central_directory
-        .checked_sub(size)
-        .and_then(|s| s.checked_sub(8))
-        .ok_or("APK signing block size out of range")?;
-    if u64::from_le_bytes(apk[start..start + 8].try_into().unwrap()) != size as u64 {
-        return Err("APK signing block sizes disagree".into());
-    }
-    let mut pairs = Vec::new();
-    let mut at = start + 8;
-    let end = central_directory - 24;
-    while at < end {
-        let len = apk
-            .get(at..at + 8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-            .ok_or("truncated signing block pair")?;
-        let len = usize::try_from(len).map_err(|_| "signing block pair too large")?;
-        if len < 4 || at + 8 + len > end {
-            return Err("signing block pair out of range".into());
-        }
-        let id = u32::from_le_bytes(apk[at + 8..at + 12].try_into().unwrap());
-        pairs.push((id, &apk[at + 12..at + 8 + len]));
-        at += 8 + len;
-    }
-    Ok(pairs)
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_deployment;
+
+pub(crate) fn valid_macos_team_id(team: &str) -> bool {
+    team.len() == 10
+        && team
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
 }
 
-/// The signing team identifier of the running process after checking the
-/// process's dynamic code signature. `Ok(None)` means validly signed without
-/// a team (ad-hoc or unsigned-but-allowed).
 #[cfg(target_os = "macos")]
-pub fn macos_running_team_id() -> Result<Option<String>, String> {
-    use std::os::raw::{c_char, c_void};
+pub(crate) use macos::{
+    running_team_id as macos_running_team_id,
+    verify_policy_resource as verify_macos_policy_resource,
+    verify_scope_resource as verify_macos_scope_resource,
+};
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::valid_macos_team_id;
+    use crate::admission::MacPolicyResource;
+    use crate::integrity::IntegrityFailure;
+    use crate::security::CompiledPolicy;
+    use std::ffi::{c_char, c_void, CStr, CString, OsStr};
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path, PathBuf};
+    use std::ptr;
+
     type OSStatus = i32;
     type CFTypeRef = *const c_void;
+
     #[link(name = "Security", kind = "framework")]
     extern "C" {
         fn SecCodeCopySelf(flags: u32, code: *mut CFTypeRef) -> OSStatus;
         fn SecCodeCheckValidity(code: CFTypeRef, flags: u32, requirement: CFTypeRef) -> OSStatus;
+        fn SecCodeCopyStaticCode(
+            code: CFTypeRef,
+            flags: u32,
+            static_code: *mut CFTypeRef,
+        ) -> OSStatus;
+        fn SecCodeCopyPath(code: CFTypeRef, flags: u32, path: *mut CFTypeRef) -> OSStatus;
+        fn SecStaticCodeCreateWithPath(
+            path: CFTypeRef,
+            flags: u32,
+            static_code: *mut CFTypeRef,
+        ) -> OSStatus;
+        fn SecStaticCodeCheckValidity(
+            code: CFTypeRef,
+            flags: u32,
+            requirement: CFTypeRef,
+        ) -> OSStatus;
+        fn SecCodeValidateFileResource(
+            code: CFTypeRef,
+            relative_path: CFTypeRef,
+            file_data: CFTypeRef,
+            flags: u32,
+        ) -> OSStatus;
         fn SecCodeCopySigningInformation(
             code: CFTypeRef,
             flags: u32,
             information: *mut CFTypeRef,
         ) -> OSStatus;
+        fn SecRequirementCreateWithString(
+            text: CFTypeRef,
+            flags: u32,
+            requirement: *mut CFTypeRef,
+        ) -> OSStatus;
+        static kSecCodeInfoMainExecutable: CFTypeRef;
+        static kSecCodeInfoPList: CFTypeRef;
         static kSecCodeInfoTeamIdentifier: CFTypeRef;
     }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFDictionaryGetValue(dict: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+        fn CFDictionaryGetTypeID() -> usize;
+        fn CFDataCreate(allocator: CFTypeRef, bytes: *const u8, size: isize) -> CFTypeRef;
+        fn CFBundleCreate(allocator: CFTypeRef, url: CFTypeRef) -> CFTypeRef;
+        fn CFBundleCopyResourcesDirectoryURL(bundle: CFTypeRef) -> CFTypeRef;
+        fn CFBundleCopySupportFilesDirectoryURL(bundle: CFTypeRef) -> CFTypeRef;
         fn CFGetTypeID(value: CFTypeRef) -> usize;
         fn CFStringGetTypeID() -> usize;
+        fn CFStringGetLength(string: CFTypeRef) -> isize;
         fn CFStringGetCString(
             string: CFTypeRef,
             buffer: *mut c_char,
             size: isize,
             encoding: u32,
         ) -> u8;
+        fn CFStringCreateWithCString(
+            allocator: CFTypeRef,
+            text: *const c_char,
+            encoding: u32,
+        ) -> CFTypeRef;
+        fn CFStringCreateWithFileSystemRepresentation(
+            allocator: CFTypeRef,
+            text: *const c_char,
+        ) -> CFTypeRef;
+        fn CFStringGetFileSystemRepresentation(
+            string: CFTypeRef,
+            buffer: *mut c_char,
+            size: isize,
+        ) -> u8;
+        fn CFURLGetTypeID() -> usize;
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: CFTypeRef,
+            buffer: *const u8,
+            length: isize,
+            is_directory: u8,
+        ) -> CFTypeRef;
+        fn CFURLGetFileSystemRepresentation(
+            url: CFTypeRef,
+            resolve_against_base: u8,
+            buffer: *mut u8,
+            max_length: isize,
+        ) -> u8;
         fn CFRelease(value: CFTypeRef);
     }
-    const K_SEC_CS_SIGNING_INFORMATION: u32 = 1 << 1;
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    const SIGNING_INFORMATION: u32 = 1 << 1;
+    const CHECK_NESTED_CODE: u32 = 1 << 3;
+    const STRICT_VALIDATE: u32 = 1 << 4;
+    const RESTRICT_SYMLINKS: u32 = 1 << 7;
+    const UTF8: u32 = 0x0800_0100;
 
     struct Owned(CFTypeRef);
+
     impl Drop for Owned {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                // SAFETY: we own one reference from a Copy/Create call.
+                // SAFETY: Owned wraps one reference from a Copy/Create call.
                 unsafe { CFRelease(self.0) };
             }
         }
     }
 
-    // SAFETY: plain Security/CoreFoundation calls on objects we own; every
-    // returned reference is released by `Owned`.
-    unsafe {
-        let mut code: CFTypeRef = std::ptr::null();
-        let status = SecCodeCopySelf(0, &mut code);
+    fn copy_running_code() -> Result<Owned, String> {
+        let mut code = ptr::null();
+        // SAFETY: code is a writable destination for the owned reference.
+        let status = unsafe { SecCodeCopySelf(0, &mut code) };
         let code = Owned(code);
         if status != 0 || code.0.is_null() {
             return Err(format!("SecCodeCopySelf failed ({status})"));
         }
-        let status = SecCodeCheckValidity(code.0, 0, std::ptr::null());
-        if status != 0 {
-            return Err(format!("running code signature is invalid ({status})"));
+        Ok(code)
+    }
+
+    fn requirement_text(team: &str) -> Result<CString, String> {
+        if !valid_macos_team_id(team) {
+            return Err("invalid team identifier".into());
         }
-        let mut info: CFTypeRef = std::ptr::null();
-        let status = SecCodeCopySigningInformation(code.0, K_SEC_CS_SIGNING_INFORMATION, &mut info);
+        // Apple-processed Mac App Store signatures may use Apple's leaf.
+        // The caller also matches the sealed TeamIdentifier to the signed pins.
+        CString::new(format!(
+            r#"anchor apple generic and (certificate leaf[subject.OU] = "{team}" or certificate leaf[field.1.2.840.113635.100.6.1.9] exists)"#
+        ))
+        .map_err(|_| "invalid Apple team requirement".into())
+    }
+
+    fn team_requirement(team: &str) -> Result<Owned, String> {
+        let text = requirement_text(team)?;
+        // SAFETY: text is a live NUL-terminated UTF-8 string. The default
+        // allocator creates a separately owned CoreFoundation reference.
+        let text = Owned(unsafe { CFStringCreateWithCString(ptr::null(), text.as_ptr(), UTF8) });
+        if text.0.is_null() {
+            return Err("cannot create Apple team requirement text".into());
+        }
+        let mut requirement = ptr::null();
+        // SAFETY: text is a live CFString and requirement is writable.
+        let status = unsafe { SecRequirementCreateWithString(text.0, 0, &mut requirement) };
+        let requirement = Owned(requirement);
+        if status != 0 || requirement.0.is_null() {
+            return Err(format!("cannot compile Apple team requirement ({status})"));
+        }
+        Ok(requirement)
+    }
+
+    fn check_dynamic_code(
+        code: &Owned,
+        requirement: Option<&Owned>,
+    ) -> Result<(), IntegrityFailure> {
+        let requirement = requirement.map_or(ptr::null(), |requirement| requirement.0);
+        // SAFETY: code and any supplied requirement are live Security framework objects.
+        let status = unsafe { SecCodeCheckValidity(code.0, 0, requirement) };
+        if status != 0 {
+            return Err(signature_failure("running code signature", status));
+        }
+        Ok(())
+    }
+
+    fn copy_static_code(code: &Owned) -> Result<Owned, String> {
+        let mut static_code = ptr::null();
+        // SAFETY: code is live and static_code receives the owned reference.
+        let status = unsafe { SecCodeCopyStaticCode(code.0, 0, &mut static_code) };
+        let static_code = Owned(static_code);
+        if status != 0 || static_code.0.is_null() {
+            return Err(format!("SecCodeCopyStaticCode failed ({status})"));
+        }
+        Ok(static_code)
+    }
+
+    fn signing_information(code: &Owned) -> Result<Owned, String> {
+        let mut info = ptr::null();
+        // SAFETY: code is live and info receives the owned dictionary.
+        let status =
+            unsafe { SecCodeCopySigningInformation(code.0, SIGNING_INFORMATION, &mut info) };
         let info = Owned(info);
         if status != 0 || info.0.is_null() {
             return Err(format!("SecCodeCopySigningInformation failed ({status})"));
         }
-        let team = CFDictionaryGetValue(info.0, kSecCodeInfoTeamIdentifier);
-        if team.is_null() {
-            return Ok(None);
+        Ok(info)
+    }
+
+    fn sealed_team_id(info: &Owned) -> Result<Option<String>, String> {
+        // SAFETY: info is a live dictionary and holds the team value until
+        // extraction finishes. The type and length are checked before decoding.
+        let team = unsafe {
+            let value = CFDictionaryGetValue(info.0, kSecCodeInfoTeamIdentifier);
+            if value.is_null() {
+                return Ok(None);
+            }
+            if CFGetTypeID(value) != CFStringGetTypeID() || CFStringGetLength(value) != 10 {
+                return Err("invalid team identifier".into());
+            }
+            let mut bytes = [0 as c_char; 11];
+            if CFStringGetCString(value, bytes.as_mut_ptr(), bytes.len() as isize, UTF8) == 0 {
+                return Err("invalid team identifier".into());
+            }
+            CStr::from_ptr(bytes.as_ptr())
+                .to_str()
+                .map_err(|_| "invalid team identifier")?
+                .to_owned()
+        };
+        Ok(Some(team))
+    }
+
+    fn canonical_url_path(url: CFTypeRef) -> Result<PathBuf, String> {
+        let mut bytes = [0; libc::PATH_MAX as usize];
+        // SAFETY: callers keep the URL's owner alive. The CoreFoundation type
+        // is checked before converting the URL into the writable buffer.
+        let converted = unsafe {
+            !url.is_null()
+                && CFGetTypeID(url) == CFURLGetTypeID()
+                && CFURLGetFileSystemRepresentation(
+                    url,
+                    1,
+                    bytes.as_mut_ptr(),
+                    bytes.len() as isize,
+                ) != 0
+        };
+        if !converted {
+            return Err("invalid code identity path".into());
         }
-        if CFGetTypeID(team) != CFStringGetTypeID() {
-            return Err("team identifier is not a string".into());
+        let path = CStr::from_bytes_until_nul(&bytes).map_err(|_| "invalid code identity path")?;
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes()));
+        if !path.is_absolute() {
+            return Err("code identity path is not absolute".into());
         }
-        let mut buffer = [0 as c_char; 64];
-        if CFStringGetCString(
-            team,
-            buffer.as_mut_ptr(),
-            buffer.len() as isize,
-            K_CF_STRING_ENCODING_UTF8,
-        ) == 0
+        path.canonicalize()
+            .map_err(|_| "cannot resolve code identity path".into())
+    }
+
+    fn static_code_path(static_code: &Owned) -> Result<PathBuf, String> {
+        let mut url = ptr::null();
+        // SAFETY: static_code is live and url receives the owned reference.
+        let status = unsafe { SecCodeCopyPath(static_code.0, 0, &mut url) };
+        let url = Owned(url);
+        if status != 0 || url.0.is_null() {
+            return Err(format!("SecCodeCopyPath failed ({status})"));
+        }
+        canonical_url_path(url.0)
+    }
+
+    fn main_executable(info: &Owned) -> Result<PathBuf, String> {
+        // SAFETY: info is a live dictionary and retains the URL through conversion.
+        let executable = unsafe { CFDictionaryGetValue(info.0, kSecCodeInfoMainExecutable) };
+        canonical_url_path(executable)
+    }
+
+    fn static_bundle_root(static_code: &Owned, info: &Owned) -> Result<PathBuf, IntegrityFailure> {
+        let unavailable = IntegrityFailure::PackageIdentityUnavailable;
+        let root = static_code_path(static_code).map_err(unavailable)?;
+        let executable = main_executable(info).map_err(unavailable)?;
+        let running = std::env::current_exe()
+            .and_then(|path| path.canonicalize())
+            .map_err(|_| unavailable("cannot resolve the running executable".into()))?;
+        if root.extension().is_none_or(|extension| extension != "app")
+            || !root.is_dir()
+            || executable.parent() != Some(root.join("Contents/MacOS").as_path())
+            || executable != running
         {
-            return Err("team identifier is not representable".into());
+            return Err(IntegrityFailure::PackageIdentityMismatch);
         }
-        Ok(Some(
-            std::ffi::CStr::from_ptr(buffer.as_ptr())
-                .to_string_lossy()
-                .into_owned(),
-        ))
+        Ok(root)
+    }
+
+    fn signature_failure(operation: &str, status: OSStatus) -> IntegrityFailure {
+        match status {
+            // Security.framework reports invalid code, failed requirements,
+            // and failed resource seals as signature violations.
+            -67062 | -67061 | -67057 | -67056 | -67055 | -67054 | -67053 | -67050 | -67045
+            | -67034 | -67023 | -67022 | -67016 | -67013 | -67007 | -67003 => {
+                IntegrityFailure::PackageIdentityMismatch
+            }
+            _ => IntegrityFailure::PackageIdentityUnavailable(format!("{operation} ({status})")),
+        }
+    }
+
+    fn check_static_code(
+        code: &Owned,
+        requirement: Option<&Owned>,
+    ) -> Result<(), IntegrityFailure> {
+        let requirement = requirement.map_or(ptr::null(), |requirement| requirement.0);
+        // SAFETY: code and any supplied requirement are live Security framework objects.
+        let status = unsafe {
+            SecStaticCodeCheckValidity(
+                code.0,
+                CHECK_NESTED_CODE | STRICT_VALIDATE | RESTRICT_SYMLINKS,
+                requirement,
+            )
+        };
+        if status != 0 {
+            return Err(signature_failure(
+                "installed app signature or resource seal",
+                status,
+            ));
+        }
+        Ok(())
+    }
+
+    struct StaticBundle {
+        code: Owned,
+        info: Owned,
+        path: PathBuf,
+    }
+
+    fn verified_running_bundle() -> Result<Option<(String, StaticBundle)>, IntegrityFailure> {
+        let unavailable = IntegrityFailure::PackageIdentityUnavailable;
+        let code = copy_running_code().map_err(unavailable)?;
+        check_dynamic_code(&code, None)?;
+        let dynamic_info = signing_information(&code).map_err(unavailable)?;
+        let Some(team) = sealed_team_id(&dynamic_info).map_err(unavailable)? else {
+            return Ok(None);
+        };
+        let requirement = team_requirement(&team).map_err(unavailable)?;
+        check_dynamic_code(&code, Some(&requirement))?;
+
+        let static_code = copy_static_code(&code).map_err(unavailable)?;
+        let info = signing_information(&static_code).map_err(unavailable)?;
+        let path = static_bundle_root(&static_code, &info)?;
+        check_static_code(&static_code, Some(&requirement))?;
+        if sealed_team_id(&info).map_err(unavailable)?.as_deref() != Some(team.as_str()) {
+            return Err(IntegrityFailure::PackageIdentityMismatch);
+        }
+        Ok(Some((
+            team,
+            StaticBundle {
+                code: static_code,
+                info,
+                path,
+            },
+        )))
+    }
+
+    /// The sealed TeamIdentifier after dynamic Apple/team authorization and
+    /// strict static validation of the running application's bundle.
+    pub(crate) fn running_team_id() -> Result<Option<String>, IntegrityFailure> {
+        verified_running_bundle().map(|bundle| bundle.map(|(team, _)| team))
+    }
+
+    fn canonical_locator_path(path: &Path) -> Result<PathBuf, String> {
+        if !path.is_absolute() {
+            return Err("installed resource locator is not absolute".into());
+        }
+        path.canonicalize()
+            .map_err(|_| "cannot resolve the installed resource locator".into())
+    }
+
+    fn canonical_locator(locator: &MacPolicyResource) -> Result<MacPolicyResource, String> {
+        Ok(MacPolicyResource {
+            owner_bundle: canonical_locator_path(&locator.owner_bundle)?,
+            selected_executable: canonical_locator_path(&locator.selected_executable)?,
+            yaml_path: canonical_locator_path(&locator.yaml_path)?,
+        })
+    }
+
+    fn bundle_url(path: &Path) -> Result<Owned, String> {
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: path contains a live byte slice of the supplied length.
+        let url = Owned(unsafe {
+            CFURLCreateFromFileSystemRepresentation(
+                ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+                1,
+            )
+        });
+        if url.0.is_null() {
+            return Err("cannot create the approved bundle URL".into());
+        }
+        Ok(url)
+    }
+
+    fn open_nested_framework(root: &Path, owner: &Path) -> Result<StaticBundle, IntegrityFailure> {
+        let unavailable = IntegrityFailure::PackageIdentityUnavailable;
+        // Only the direct framework slot is part of the accepted loader layout.
+        let frameworks = root.join("Contents/Frameworks");
+        if owner.parent() != Some(frameworks.as_path())
+            || owner
+                .extension()
+                .is_none_or(|extension| extension != "framework")
+            || !owner.is_dir()
+        {
+            return Err(IntegrityFailure::PackageIdentityMismatch);
+        }
+        let url = bundle_url(owner).map_err(unavailable)?;
+        let mut code = ptr::null();
+        // SAFETY: url is live and code receives the owned reference.
+        let status = unsafe { SecStaticCodeCreateWithPath(url.0, 0, &mut code) };
+        let code = Owned(code);
+        if status != 0 || code.0.is_null() {
+            return Err(unavailable(format!(
+                "cannot open the nested code owner ({status})"
+            )));
+        }
+        let code_path = static_code_path(&code).map_err(unavailable)?;
+        if code_path != owner && code_path.parent() != Some(owner.join("Versions").as_path()) {
+            return Err(IntegrityFailure::PackageIdentityMismatch);
+        }
+        // Outer strict nested validation established this framework's signed
+        // requirement. Check its executable and resource seal before using it.
+        check_static_code(&code, None)?;
+        let info = signing_information(&code).map_err(unavailable)?;
+        Ok(StaticBundle {
+            code,
+            info,
+            path: owner.to_owned(),
+        })
+    }
+
+    fn signed_assets_name(info: &Owned) -> Result<PathBuf, String> {
+        let mut bytes = [0 as c_char; libc::PATH_MAX as usize];
+        // SAFETY: info is live and holds the sealed plist and its values.
+        // The fixed key is a C string. We check types before using them.
+        unsafe {
+            let plist = CFDictionaryGetValue(info.0, kSecCodeInfoPList);
+            if plist.is_null() || CFGetTypeID(plist) != CFDictionaryGetTypeID() {
+                return Err("installed owner has no signed property list".into());
+            }
+            let key = Owned(CFStringCreateWithCString(
+                ptr::null(),
+                c"FLTAssetsPath".as_ptr(),
+                UTF8,
+            ));
+            if key.0.is_null() {
+                return Err("cannot create the signed asset key".into());
+            }
+            let assets = CFDictionaryGetValue(plist, key.0);
+            if assets.is_null() {
+                return Ok("flutter_assets".into());
+            }
+            if CFGetTypeID(assets) != CFStringGetTypeID()
+                || CFStringGetFileSystemRepresentation(
+                    assets,
+                    bytes.as_mut_ptr(),
+                    bytes.len() as isize,
+                ) == 0
+            {
+                return Err("invalid signed asset path".into());
+            }
+        }
+        // SAFETY: successful CoreFoundation conversion supplies a final NUL.
+        let bytes = unsafe { CStr::from_ptr(bytes.as_ptr()) }.to_bytes();
+        let path = PathBuf::from(OsStr::from_bytes(bytes));
+        if path.as_os_str().is_empty()
+            || path
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err("invalid signed asset path".into());
+        }
+        Ok(path)
+    }
+
+    fn resource_directory(bundle: &Owned, support_files: bool) -> Result<PathBuf, String> {
+        // SAFETY: bundle is live and the Copy calls return owned URLs.
+        let url = Owned(unsafe {
+            if support_files {
+                CFBundleCopySupportFilesDirectoryURL(bundle.0)
+            } else {
+                CFBundleCopyResourcesDirectoryURL(bundle.0)
+            }
+        });
+        canonical_url_path(url.0)
+    }
+
+    fn policy_resource_owner(
+        locator: &MacPolicyResource,
+    ) -> Result<(StaticBundle, PathBuf), IntegrityFailure> {
+        let (_, root) =
+            verified_running_bundle()?.ok_or(IntegrityFailure::PackageIdentityMismatch)?;
+        let owner = if locator.owner_bundle == root.path {
+            root
+        } else {
+            open_nested_framework(&root.path, &locator.owner_bundle)?
+        };
+        let base = selected_resource_base(&owner, locator)?;
+        Ok((owner, base))
+    }
+
+    fn selected_resource_base(
+        owner: &StaticBundle,
+        locator: &MacPolicyResource,
+    ) -> Result<PathBuf, IntegrityFailure> {
+        let unavailable = IntegrityFailure::PackageIdentityUnavailable;
+        if main_executable(&owner.info).map_err(unavailable)? != locator.selected_executable
+            || !locator.selected_executable.starts_with(&owner.path)
+            || !locator.selected_executable.is_file()
+        {
+            return Err(IntegrityFailure::PackageIdentityMismatch);
+        }
+
+        let url = bundle_url(&owner.path).map_err(unavailable)?;
+        // SAFETY: url describes a real bundle directory and remains live.
+        let bundle = Owned(unsafe { CFBundleCreate(ptr::null(), url.0) });
+        if bundle.0.is_null() {
+            return Err(unavailable(
+                "cannot open the installed resource bundle".into(),
+            ));
+        }
+        let base = resource_directory(&bundle, true).map_err(unavailable)?;
+        let resources = resource_directory(&bundle, false).map_err(unavailable)?;
+        let assets_name = signed_assets_name(&owner.info).map_err(unavailable)?;
+        let assets = canonical_locator_path(&resources.join(assets_name)).map_err(unavailable)?;
+        let expected_yaml = assets.join("shorebird.yaml");
+        if !base.starts_with(&owner.path)
+            || !resources.starts_with(&base)
+            || !assets.starts_with(&resources)
+            || locator.yaml_path != expected_yaml
+            || !locator.yaml_path.is_file()
+        {
+            return Err(IntegrityFailure::PackageIdentityMismatch);
+        }
+        Ok(base)
+    }
+
+    fn check_resource_bytes(
+        code: &Owned,
+        base: &Path,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<(), IntegrityFailure> {
+        let unavailable = IntegrityFailure::PackageIdentityUnavailable;
+        let relative = path
+            .strip_prefix(base)
+            .map_err(|_| IntegrityFailure::PackageIdentityMismatch)?;
+        if relative.as_os_str().is_empty() {
+            return Err(IntegrityFailure::PackageIdentityMismatch);
+        }
+        let relative = CString::new(relative.as_os_str().as_bytes())
+            .map_err(|_| unavailable("invalid resource path".into()))?;
+        // SAFETY: relative is a live filesystem C string and bytes is the
+        // exact provided buffer. CoreFoundation owns a copy of each value.
+        let (relative, data) = unsafe {
+            let name = Owned(CFStringCreateWithFileSystemRepresentation(
+                ptr::null(),
+                relative.as_ptr(),
+            ));
+            let data = Owned(CFDataCreate(
+                ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+            ));
+            (name, data)
+        };
+        if relative.0.is_null() || data.0.is_null() {
+            return Err(unavailable(
+                "cannot represent the installed resource".into(),
+            ));
+        }
+        // SAFETY: code, relative, and data remain live during the check.
+        let status = unsafe { SecCodeValidateFileResource(code.0, relative.0, data.0, 0) };
+        if status != 0 {
+            return Err(signature_failure(
+                "installed resource seal verification",
+                status,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_policy_resource(
+        policy: &CompiledPolicy,
+        locator: &MacPolicyResource,
+        bytes: &[u8],
+    ) -> Result<MacPolicyResource, IntegrityFailure> {
+        let unavailable = IntegrityFailure::PackageIdentityUnavailable;
+        let locator = canonical_locator(locator).map_err(unavailable)?;
+        #[cfg(test)]
+        if crate::integrity::tests::uses_synthetic_deployment(policy) {
+            return match std::fs::read(&locator.yaml_path) {
+                Ok(installed) if installed == bytes => Ok(locator),
+                _ => Err(IntegrityFailure::PackageIdentityMismatch),
+            };
+        }
+        let _ = policy;
+        let (owner, base) = policy_resource_owner(&locator)?;
+        check_resource_bytes(&owner.code, &base, &locator.yaml_path, bytes)?;
+        Ok(locator)
+    }
+
+    pub(crate) fn verify_scope_resource(
+        policy: &CompiledPolicy,
+        locator: &MacPolicyResource,
+        supplied: Option<&[u8]>,
+    ) -> Result<bool, IntegrityFailure> {
+        let unavailable = IntegrityFailure::PackageIdentityUnavailable;
+        let path = locator.yaml_path.with_file_name(format!(
+            "shorebird_release_scope_macos_{}.json",
+            crate::config::current_arch()
+        ));
+        #[cfg(test)]
+        if crate::integrity::tests::uses_synthetic_deployment(policy) {
+            return Ok(
+                std::fs::read(path).is_ok_and(|installed| supplied == Some(installed.as_slice()))
+            );
+        }
+        let _ = policy;
+        let (owner, base) = policy_resource_owner(locator)?;
+        let actual = match std::fs::symlink_metadata(&path) {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(unavailable("cannot inspect the installed scope".into())),
+        };
+        if !actual.is_file() {
+            return Err(IntegrityFailure::PackageIdentityMismatch);
+        }
+        let mut installed = Vec::new();
+        let limit = crate::selection_v2::MAX_JSON;
+        std::fs::File::open(&path)
+            .and_then(|file| file.take((limit + 1) as u64).read_to_end(&mut installed))
+            .map_err(|_| unavailable("cannot read the installed scope".into()))?;
+        if installed.len() > limit {
+            return Ok(false);
+        }
+        check_resource_bytes(&owner.code, &base, &path, &installed)?;
+        Ok(supplied == Some(installed.as_slice()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::process::Command;
+
+        #[test]
+        fn apple_team_requirement_accepts_only_safe_team_literals() {
+            let text = requirement_text("ABCDE12345").unwrap();
+            assert_eq!(
+                text.to_str().unwrap(),
+                r#"anchor apple generic and (certificate leaf[subject.OU] = "ABCDE12345" or certificate leaf[field.1.2.840.113635.100.6.1.9] exists)"#
+            );
+            for invalid in [
+                "ABC",
+                "abcde12345",
+                "ABCDE12345\0",
+                "ABCDE\0XXXX",
+                "ABC\"ABCDE1",
+            ] {
+                assert!(requirement_text(invalid).is_err(), "{invalid:?}");
+            }
+        }
+
+        #[test]
+        fn native_apple_requirement_compiles_and_refuses_the_ad_hoc_runner() {
+            let code = copy_running_code().unwrap();
+            let requirement = team_requirement("ABCDE12345").unwrap();
+            let result = check_dynamic_code(&code, Some(&requirement));
+            assert_eq!(result, Err(IntegrityFailure::PackageIdentityMismatch));
+        }
+
+        #[test]
+        fn static_self_enforces_the_resource_seal() {
+            const CHILD_ROOT: &str = "SHOREBIRD_TEST_SIGNED_RESOURCE_BUNDLE";
+            const CHILD_TAMPERED: &str = "SHOREBIRD_TEST_SIGNED_RESOURCE_TAMPERED";
+            if let Some(root) = std::env::var_os(CHILD_ROOT) {
+                let path = PathBuf::from(root);
+                let code = copy_running_code().unwrap();
+                check_dynamic_code(&code, None).unwrap();
+                let static_code = copy_static_code(&code).unwrap();
+                let info = signing_information(&static_code).unwrap();
+                assert_eq!(static_bundle_root(&static_code, &info).unwrap(), path,);
+                let checked = check_static_code(&static_code, None);
+                if std::env::var_os(CHILD_TAMPERED).is_some() {
+                    assert_eq!(checked, Err(IntegrityFailure::PackageIdentityMismatch));
+                } else {
+                    checked.unwrap();
+                    let owner = StaticBundle {
+                        code: static_code,
+                        info,
+                        path: path.clone(),
+                    };
+                    let mut locator = MacPolicyResource {
+                        owner_bundle: path.clone(),
+                        selected_executable: path.join("Contents/MacOS/Fixture"),
+                        yaml_path: path.join("Contents/Resources/flutter_assets/shorebird.yaml"),
+                    };
+                    let base = selected_resource_base(&owner, &locator).unwrap();
+                    check_resource_bytes(
+                        &owner.code,
+                        &base,
+                        &locator.yaml_path,
+                        b"sealed resource",
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        check_resource_bytes(
+                            &owner.code,
+                            &base,
+                            &locator.yaml_path,
+                            b"alternate signed YAML bytes"
+                        ),
+                        Err(IntegrityFailure::PackageIdentityMismatch)
+                    );
+
+                    let original_yaml = locator.yaml_path.clone();
+                    locator.yaml_path = original_yaml.with_file_name("decoy.yaml");
+                    assert!(selected_resource_base(&owner, &locator).is_err());
+                    locator.yaml_path = original_yaml;
+                    locator.selected_executable = path.join("Contents/MacOS/Decoy");
+                    assert!(selected_resource_base(&owner, &locator).is_err());
+                }
+                return;
+            }
+
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().canonicalize().unwrap().join("Fixture.app");
+            let macos = root.join("Contents/MacOS");
+            let resources = root.join("Contents/Resources/flutter_assets");
+            fs::create_dir_all(&macos).unwrap();
+            fs::create_dir_all(&resources).unwrap();
+            fs::write(
+                root.join("Contents/Info.plist"),
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Fixture</string>
+<key>CFBundleIdentifier</key><string>dev.shorebird.static-code-fixture</string>
+<key>CFBundleName</key><string>Fixture</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+</dict></plist>"#,
+            )
+            .unwrap();
+            let runner = macos.join("Fixture");
+            fs::copy(std::env::current_exe().unwrap(), &runner).unwrap();
+            let resource = resources.join("shorebird.yaml");
+            fs::write(&resource, b"sealed resource").unwrap();
+            fs::write(resources.join("decoy.yaml"), b"sealed resource").unwrap();
+            let signed = Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-", "--timestamp=none"])
+                .arg(&root)
+                .output()
+                .unwrap();
+            assert!(
+                signed.status.success(),
+                "{}",
+                String::from_utf8_lossy(&signed.stderr)
+            );
+
+            for tampered in [false, true] {
+                let mut child = Command::new(&runner);
+                child
+                    .args([
+                        "--exact",
+                        "package_identity::macos::tests::static_self_enforces_the_resource_seal",
+                    ])
+                    .env(CHILD_ROOT, &root)
+                    .env_remove(CHILD_TAMPERED);
+                if tampered {
+                    fs::write(&resource, b"changed resource").unwrap();
+                    child.env(CHILD_TAMPERED, "1");
+                }
+                let output = child.output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
     }
 }
 
@@ -231,11 +867,10 @@ pub fn macos_running_team_id() -> Result<Option<String>, String> {
 /// Authenticode signer of the PE file at `path` (hardening P6, contract §12).
 ///
 /// The file is opened once, without write or delete sharing, so it cannot be
-/// replaced while it is checked. Its bytes must measure to
-/// `expected_measurement` (the measurement of the loaded module), which ties
-/// the signer to the module the gate measured, and `WinVerifyTrust` then
-/// verifies the signature of that same open handle: the file digest, the
-/// signature and a chain to a trusted root, with revocation checking off and
+/// replaced while it is checked. Its DLL file layout and selected sections
+/// must match `expected_measurement`. Evidence from mapped memory is limited
+/// to the section headers. `WinVerifyTrust` checks the signature of the same
+/// open handle, including its file digest and chain to a trusted root, with revocation checking off and
 /// no network retrieval, so the check never blocks startup on the network.
 /// Only full success is accepted. A signature without an RFC 3161 timestamp
 /// stops verifying once its certificate expires, so release signing must
@@ -346,79 +981,28 @@ pub fn windows_module_signers(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
-
-    fn prefixed(parts: &[&[u8]]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for part in parts {
-            out.extend_from_slice(&(part.len() as u32).to_le_bytes());
-            out.extend_from_slice(part);
-        }
-        out
-    }
-
-    /// A minimal APK: one stored entry, a signing block with the given
-    /// scheme ids each naming `certificate`, then the central directory.
-    pub fn apk_with_signers(blocks: &[(u32, &[u8])]) -> Vec<u8> {
-        let mut apk = b"PK\x03\x04 local entry bytes".to_vec();
-        let mut pairs = Vec::new();
-        for (id, certificate) in blocks {
-            let signed_data = prefixed(&[&prefixed(&[b"digest"]), &prefixed(&[certificate])]);
-            let signer = prefixed(&[&signed_data, &prefixed(&[b"sig"]), b"public key"]);
-            let value = prefixed(&[&prefixed(&[&signer])]);
-            pairs.extend_from_slice(&((value.len() + 4) as u64).to_le_bytes());
-            pairs.extend_from_slice(&id.to_le_bytes());
-            pairs.extend_from_slice(&value);
-        }
-        let size = (pairs.len() + 8 + 16) as u64;
-        apk.extend_from_slice(&size.to_le_bytes());
-        apk.extend_from_slice(&pairs);
-        apk.extend_from_slice(&size.to_le_bytes());
-        apk.extend_from_slice(b"APK Sig Block 42");
-        let central_directory = apk.len() as u32;
-        apk.extend_from_slice(b"PK\x01\x02 central directory");
-        let mut eocd = vec![0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0, 1, 0, 1, 0];
-        eocd.extend_from_slice(&20u32.to_le_bytes());
-        eocd.extend_from_slice(&central_directory.to_le_bytes());
-        eocd.extend_from_slice(&0u16.to_le_bytes());
-        apk.extend_from_slice(&eocd);
-        apk
-    }
-
-    pub fn digest(certificate: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(certificate))
-    }
-
     #[test]
-    fn reads_the_signer_of_the_newest_scheme() {
-        let apk = apk_with_signers(&[(0x7109_871a, b"old v2 cert"), (0xf053_68c0, b"v3 cert")]);
-        assert_eq!(
-            apk_signer_certificate_digests(&apk).unwrap(),
-            vec![digest(b"v3 cert")]
-        );
-        let v2_only = apk_with_signers(&[(0x7109_871a, b"v2 cert")]);
-        assert_eq!(
-            apk_signer_certificate_digests(&v2_only).unwrap(),
-            vec![digest(b"v2 cert")]
-        );
-    }
+    fn current_signer_binding_is_bounded_and_order_independent() {
+        use super::android::{Observation, MAX_SIGNERS};
 
-    #[test]
-    fn unsigned_or_corrupt_apks_have_no_identity() {
-        // v1 (JAR) signing only: no block, so no identity is inferred.
-        assert!(apk_signer_certificate_digests(&apk_with_signers(&[(0x42, b"x")])).is_err());
-        assert!(apk_signer_certificate_digests(b"not a zip").is_err());
-        let mut apk = apk_with_signers(&[(0xf053_68c0, b"cert")]);
-        let magic = apk
-            .windows(16)
-            .position(|w| w == b"APK Sig Block 42")
-            .unwrap();
-        apk[magic] ^= 1;
-        assert!(apk_signer_certificate_digests(&apk).is_err());
-        let mut apk = apk_with_signers(&[(0xf053_68c0, b"cert")]);
-        apk[magic - 8] ^= 1; // footer size disagrees with header size
-        assert!(apk_signer_certificate_digests(&apk).is_err());
+        let mut observation = Observation::default();
+        assert!(observation.signers().is_err());
+        assert!(observation.bind(&[[1; 32], [2; 32]]));
+        assert!(observation.bind(&[[2; 32], [1; 32], [2; 32]]));
+        assert_eq!(
+            observation.signers().unwrap(),
+            [hex::encode([1; 32]), hex::encode([2; 32])]
+        );
+        assert!(!observation.bind(&[[1; 32]]));
+        assert!(observation.signers().is_err());
+        assert!(!observation.bind(&[[1; 32], [2; 32]]));
+
+        let mut observation = Observation::default();
+        assert!(!observation.bind(&[[3; 32]; MAX_SIGNERS + 1]));
+        assert!(observation.signers().is_err());
+        let mut observation = Observation::default();
+        assert!(!observation.bind(&[]));
+        assert!(observation.signers().is_err());
     }
 
     #[cfg(target_os = "macos")]
@@ -428,12 +1012,13 @@ pub(crate) mod tests {
         // valid, but without a team. On Intel it leaves them unsigned, which
         // SecCodeCheckValidity reports as errSecCSUnsigned (-67062). Either
         // way no team is attested, so a manifest naming one rejects them.
-        let result = macos_running_team_id();
+        let result = super::macos_running_team_id();
         if cfg!(target_arch = "aarch64") {
             assert_eq!(result, Ok(None));
         } else {
             assert!(
-                result == Ok(None) || result.as_ref().is_err_and(|e| e.contains("(-67062)")),
+                result == Ok(None)
+                    || result == Err(crate::integrity::IntegrityFailure::PackageIdentityMismatch),
                 "{result:?}"
             );
         }

@@ -1,0 +1,14 @@
+language = "C"
+include_guard = "updater_admission_h"
+autogen_warning = "/* Generated private engine bridge. */"
+cpp_compat = true
+includes = ["updater_engine.h"]
+after_includes = """
+#if defined(_WIN32)
+#define SHOREBIRD_PRIVATE
+#else
+#define SHOREBIRD_PRIVATE __attribute__((visibility("hidden")))
+#endif
+"""
+[fn]
+prefix = "SHOREBIRD_PRIVATE"

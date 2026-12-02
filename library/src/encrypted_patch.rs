@@ -426,6 +426,7 @@ fn decrypt_with_context(
     let found = if let Some(provider) = config.patch_decryption_key_provider_v2 {
         let grant = crate::selection_v2::grant_for_patch(config, patch, client_id)?;
         let context = std::ffi::CString::new(grant.context_json()?)?;
+        crate::admission::grant()?;
         unsafe {
             provider(
                 key_id.as_ptr(),
@@ -444,6 +445,7 @@ fn decrypt_with_context(
         let provider = config
             .patch_decryption_key_provider
             .context("Missing patch key provider")?;
+        crate::admission::grant()?;
         unsafe {
             provider(
                 key_id.as_ptr(),
@@ -454,6 +456,7 @@ fn decrypt_with_context(
             )
         }
     };
+    crate::admission::grant()?;
     if !found || written != key.0.len() {
         return Err(KeyResolutionFailed.into());
     }
@@ -565,6 +568,8 @@ mod tests {
                 .unwrap()
                 .to_string(),
             libapp_path: directory.join("base"),
+            #[cfg(target_os = "linux")]
+            protected_original: None,
             base_url: "http://localhost".to_string(),
             network_hooks: NetworkHooks::default(),
             file_provider: Box::new(BaseProvider),
@@ -647,6 +652,70 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
         assert_eq!(std::fs::read(path).unwrap(), bytes("ciphertext_base64"));
+    }
+
+    #[test]
+    #[serial]
+    fn a_key_callback_in_flight_cannot_authorize_work_after_refusal() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Barrier, LazyLock,
+        };
+        static ENTERED: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
+        static RESUME: LazyLock<Barrier> = LazyLock::new(|| Barrier::new(2));
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn blocked_key(
+            id: *const libc::c_char,
+            aad: *const libc::c_char,
+            out: *mut u8,
+            capacity: usize,
+            written: *mut usize,
+        ) -> bool {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            ENTERED.wait();
+            RESUME.wait();
+            unsafe { resolve_key(id, aad, out, capacity, written) }
+        }
+
+        crate::testing_reset_config();
+        let directory = tempfile::tempdir().unwrap();
+        let mut clone = config(directory.path());
+        clone.patch_decryption_key_provider = Some(blocked_key);
+        let path = directory.path().join("download");
+        std::fs::write(&path, bytes("ciphertext_base64")).unwrap();
+        let worker_path = path.clone();
+        let worker_clone = clone.clone();
+        let first = std::thread::spawn(move || {
+            let request = request();
+            decrypt_with_context(
+                &worker_clone,
+                &response().patch.unwrap(),
+                &request.client_id,
+                &worker_path,
+                &request.platform,
+                &request.arch,
+            )
+            .is_err()
+        });
+        ENTERED.wait();
+        crate::security::testing_set_compiled_policy(Some(
+            crate::integrity::tests::hardened_with_key(),
+        ));
+        assert!(crate::admission::admit(b"", None).is_err());
+        RESUME.wait();
+        assert!(first.join().unwrap());
+        let request = request();
+        assert!(decrypt_with_context(
+            &clone,
+            &response().patch.unwrap(),
+            &request.client_id,
+            &path,
+            &request.platform,
+            &request.arch
+        )
+        .is_err());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        crate::testing_reset_config();
     }
 
     #[test]
@@ -800,7 +869,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_string();
-        let yaml = crate::yaml::YamlConfig::from_yaml(&format!("app_id: test\npatch_public_key: {key}\npatch_verification: strict\npatch_response_verification: required\n")).unwrap();
+        let yaml = format!("app_id: test\npatch_public_key: {key}\npatch_verification: strict\npatch_response_verification: required\n");
         let app = AppConfig {
             app_storage_dir: directory.path().to_string_lossy().to_string(),
             code_cache_dir: directory.path().to_string_lossy().to_string(),

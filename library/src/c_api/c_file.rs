@@ -16,6 +16,7 @@ pub struct CFileProvider {
 
 impl ExternalFileProvider for CFileProvider {
     fn open(&self) -> anyhow::Result<Box<dyn ReadSeek>> {
+        crate::admission::grant()?;
         let handle = (self.file_callbacks.open)();
         if handle.is_null() {
             return Err(anyhow::anyhow!("CFile open failed"));
@@ -38,6 +39,7 @@ impl Drop for CFile {
 
 impl Read for CFile {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        crate::admission::grant().map_err(std::io::Error::other)?;
         Ok((self.file_callbacks.read)(
             self.handle,
             buf.as_mut_ptr(),
@@ -53,6 +55,7 @@ impl Seek for CFile {
             std::io::SeekFrom::End(offset) => (offset, libc::SEEK_END),
             std::io::SeekFrom::Current(offset) => (offset, libc::SEEK_CUR),
         };
+        crate::admission::grant().map_err(std::io::Error::other)?;
         let result = (self.file_callbacks.seek)(self.handle, offset, whence);
         if result < 0 {
             Err(std::io::Error::other(format!(

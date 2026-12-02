@@ -2,7 +2,7 @@
 use crate::network::NetworkHooks;
 
 use crate::updater::AppConfig;
-use crate::yaml::{PatchResponseVerificationMode, PatchVerificationMode, YamlConfig};
+use crate::yaml::{PatchResponseVerificationMode, PatchVerificationMode};
 use crate::{ExternalFileProvider, UpdateError};
 use std::path::PathBuf;
 
@@ -17,6 +17,9 @@ static CHECKED_NATIVE_ONLY: AtomicBool = AtomicBool::new(false);
 static SELECTION_V2_ONLY: AtomicBool = AtomicBool::new(false);
 pub(crate) fn require_selection_v2_initialization() {
     SELECTION_V2_ONLY.store(true, Ordering::Release);
+}
+pub(crate) fn selection_v2_required() -> bool {
+    SELECTION_V2_ONLY.load(Ordering::Acquire)
 }
 // A key-refused interpreter boot runs BASE for the remainder of this process,
 // even if clearing its durable breadcrumb fails. Never promote that breadcrumb
@@ -76,9 +79,35 @@ const DEFAULT_BASE_URL: &str = "http://localhost:8080";
 /// cbindgen:ignore
 const DEFAULT_CHANNEL: &str = "stable";
 
-fn global_config() -> &'static Mutex<Option<UpdateConfig>> {
-    static INSTANCE: OnceCell<Mutex<Option<UpdateConfig>>> = OnceCell::new();
-    INSTANCE.get_or_init(|| Mutex::new(None))
+#[derive(Default)]
+struct ProcessConfig {
+    value: Option<UpdateConfig>,
+    initialization: Option<crate::native_boot::Initialization>,
+    host_fingerprint: Option<[u8; 32]>,
+}
+
+impl ProcessConfig {
+    fn already_admitted(
+        &self,
+        request: Option<&crate::native_boot::Initialization>,
+    ) -> Result<bool> {
+        if self.value.is_none() {
+            return Ok(false);
+        }
+        let Some(request) = request else {
+            bail!(crate::InitError::AlreadyInitialized);
+        };
+        anyhow::ensure!(
+            self.initialization.as_ref() == Some(request),
+            crate::InitError::Incompatible
+        );
+        Ok(true)
+    }
+}
+
+fn global_config() -> &'static Mutex<ProcessConfig> {
+    static INSTANCE: OnceCell<Mutex<ProcessConfig>> = OnceCell::new();
+    INSTANCE.get_or_init(|| Mutex::new(ProcessConfig::default()))
 }
 
 /// Session-scoped patch number this process is using. Set by
@@ -117,9 +146,8 @@ pub fn testing_reset_config() {
     // A flush left over from the last test would read and send this one's
     // queue.
     crate::updater::testing_wait_for_event_flushes();
-    with_config_mut(|config| {
-        *config = None;
-    });
+    crate::admission::reset();
+    *global_config().lock().expect("Config poisoned") = ProcessConfig::default();
     set_running_patch_number(None);
     crate::encrypted_patch::reset_provider();
     crate::native_boot::reset();
@@ -137,6 +165,7 @@ pub fn check_initialized_and_call<F, R>(
 where
     F: FnOnce(&UpdateConfig) -> anyhow::Result<R>,
 {
+    crate::admission::grant()?;
     match maybe_config {
         Some(config) => f(config),
         None => anyhow::bail!(UpdateError::ConfigNotInitialized),
@@ -152,7 +181,7 @@ where
     let lock = global_config()
         .lock()
         .expect("Failed to acquire updater lock.");
-    check_initialized_and_call(f, &lock)
+    check_initialized_and_call(f, &lock.value)
 }
 
 pub fn with_config_mut<F, R>(f: F) -> R
@@ -162,7 +191,7 @@ where
     let mut lock = global_config()
         .lock()
         .expect("Failed to acquire updater lock.");
-    f(&mut lock)
+    f(&mut lock.value)
 }
 
 // The config passed into init.  This is immutable once set and copyable.
@@ -178,6 +207,8 @@ pub struct UpdateConfig {
     pub app_id: String,
     pub release_version: String,
     pub libapp_path: PathBuf,
+    #[cfg(target_os = "linux")]
+    pub(crate) protected_original: Option<std::sync::Arc<std::fs::File>>,
     pub base_url: String,
     pub network_hooks: NetworkHooks,
     pub file_provider: Box<dyn ExternalFileProvider>,
@@ -190,11 +221,12 @@ pub struct UpdateConfig {
 }
 
 /// Returns Ok if the config was set successfully, Err if it was already set.
+#[cfg(test)]
 pub fn set_config(
     app_config: AppConfig,
     file_provider: Box<dyn ExternalFileProvider>,
     libapp_path: PathBuf,
-    yaml: &YamlConfig,
+    yaml: &str,
     network_hooks: NetworkHooks,
 ) -> Result<()> {
     set_config_with_native_options(
@@ -208,23 +240,27 @@ pub fn set_config(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn set_config_with_native_options(
     app_config: AppConfig,
     file_provider: Box<dyn ExternalFileProvider>,
     libapp_path: PathBuf,
-    yaml: &YamlConfig,
+    yaml: &str,
     network_hooks: NetworkHooks,
     native_options: crate::native_boot::NativeOptions,
     checked: bool,
 ) -> Result<()> {
+    let admitted = crate::admission::admit(yaml.as_bytes(), None)?;
     set_config_with_binding(
         app_config,
         file_provider,
         libapp_path,
-        yaml,
+        &admitted,
         network_hooks,
         native_options,
         checked,
+        None,
+        None,
         None,
         None,
     )
@@ -235,159 +271,245 @@ pub(crate) fn set_config_with_binding(
     app_config: AppConfig,
     file_provider: Box<dyn ExternalFileProvider>,
     libapp_path: PathBuf,
-    yaml: &YamlConfig,
+    installed: &crate::admission::InstalledYaml,
     network_hooks: NetworkHooks,
     native_options: crate::native_boot::NativeOptions,
     checked: bool,
     selection_scope: Option<crate::selection_v2::ReleaseScope>,
     selection_baseline: Option<Box<dyn ExternalFileProvider>>,
+    initialization: Option<crate::native_boot::Initialization>,
+    host_probe: Option<&dyn Fn() -> Option<[u8; 32]>>,
 ) -> Result<()> {
-    // Security admission precedes everything else: a refused hardened
-    // configuration publishes no config, so no key is requested and no patch
-    // is activated (the engine continues on the bundled base). Every entry
-    // point (v1, checked native, v2) passes through here, so none can serve
-    // as a weaker retry path.
-    let policy = crate::security::compiled();
-    let admitted = crate::security::admit(&policy, yaml)?;
-    // Hardened only: the signed build manifest, the loaded engine module and
-    // the package identity must match (P3). Like admission, a failure
-    // publishes nothing; legacy returns immediately.
-    crate::integrity::check(&policy, &yaml.build_manifest, &libapp_path)?;
-    shorebird_debug!("Security profile: {}", policy.profile.as_str());
-    if policy.development_exceptions {
-        shorebird_warn!(
-            "DEVELOPMENT-ONLY hardened updater: loopback HTTP is allowed. Never ship this build."
+    installed.require_route(selection_scope.is_some())?;
+    let yaml = &installed.parsed;
+    let admitted = installed.options;
+    #[cfg(target_os = "linux")]
+    let protected_original = if yaml.deployment_trust.as_deref()
+        == Some("linux-protected-deployment")
+    {
+        anyhow::ensure!(
+            selection_scope
+                .as_ref()
+                .is_none_or(|s| s.runtime_profile == "native-aot"),
+            "This Linux distribution supports native AOT only"
+        );
+        crate::integrity::validate_linux_original_aot(&crate::security::compiled(), &libapp_path)
+            .map_err(|err| crate::admission::refuse(err.code()))?
+            .map(std::sync::Arc::new)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let mut initialization = initialization;
+    #[cfg(target_os = "linux")]
+    if let (Some(request), Some(file)) = (initialization.as_mut(), protected_original.as_ref()) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file
+            .metadata()
+            .map_err(|_| crate::admission::refuse("deployment_enrollment_invalid"))?;
+        request.protected_original = Some((meta.dev(), meta.ino()));
+    }
+    if !checked && CHECKED_NATIVE_ONLY.load(Ordering::Acquire) {
+        bail!("A checked native initialization is required after encrypted native initialization was attempted");
+    }
+    let hardened = crate::security::compiled().is_hardened();
+    let full = match yaml.full_replacement.as_deref() {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) if hardened => bail!("Invalid full replacement declaration"),
+        Some(_) => false,
+    };
+    let needs_host = hardened && cfg!(any(target_os = "macos", target_os = "ios"));
+    if hardened {
+        if let Some(scope) = selection_scope.as_ref() {
+            anyhow::ensure!(
+                (scope.runtime_profile == "interpreter-full") == full,
+                "Release scope does not match installed replacement mode"
+            );
+            if full {
+                anyhow::ensure!(
+                    yaml.host_abi == scope.host_abi_hash
+                        && yaml.replacement_base_hash.as_deref()
+                            == Some(scope.base_artifact_hash.as_str()),
+                    "Release scope does not match installed replacement host or baseline"
+                );
+            }
+        }
+        anyhow::ensure!(
+            !full || cfg!(any(target_os = "macos", target_os = "ios")),
+            "Replacement host unavailable on this platform"
         );
     }
-    with_config_mut(|config: &mut Option<UpdateConfig>| {
+    let already_configured = global_config()
+        .lock()
+        .expect("Config poisoned")
+        .already_admitted(initialization.as_ref())?;
+    anyhow::ensure!(
+        !needs_host || host_probe.is_some(),
+        "Packaged host readiness required"
+    );
+    if already_configured && !needs_host {
+        return crate::admission::grant();
+    }
+
+    let mut code_cache_path = std::path::PathBuf::from(&app_config.code_cache_dir);
+    code_cache_path.push("downloads");
+    let download_dir = code_cache_path;
+
+    let selection_baseline = if selection_scope
+        .as_ref()
+        .is_some_and(|s| s.runtime_profile == "native-aot")
+    {
+        None
+    } else {
+        selection_baseline
+    };
+    let new_config = UpdateConfig {
+        selection_scope,
+        selection_baseline,
+        native_options,
+        storage_dir: std::path::PathBuf::from(app_config.app_storage_dir),
+        download_dir,
+        channel: yaml
+            .channel
+            .as_deref()
+            .unwrap_or(DEFAULT_CHANNEL)
+            .to_owned(),
+        auto_update: yaml.auto_update.unwrap_or(true),
+        app_id: yaml.app_id.to_string(),
+        release_version: app_config.release_version.to_string(),
+        libapp_path,
+        #[cfg(target_os = "linux")]
+        protected_original,
+        base_url: yaml
+            .base_url
+            .as_deref()
+            .unwrap_or(DEFAULT_BASE_URL)
+            .to_owned(),
+        network_hooks,
+        file_provider,
+        patch_public_key: yaml.patch_public_key.to_owned(),
+        patch_decryption_key_provider: crate::encrypted_patch::provider(),
+        patch_decryption_key_provider_v2: crate::encrypted_patch::provider_v2(),
+        patch_verification: admitted.patch_verification,
+        patch_response_verification: admitted.patch_response_verification,
+    };
+    if CHECKED_NATIVE_ONLY.load(Ordering::Relaxed)
+        && !new_config.native_options.encrypted(&new_config)
+    {
+        bail!("Encrypted native initialization must complete before this updater can be used");
+    }
+    if let Some(scope) = &new_config.selection_scope {
+        scope.validate()?;
         anyhow::ensure!(
-            !SELECTION_V2_ONLY.load(Ordering::Acquire) || selection_scope.is_some(),
-            "A v2 initialization attempt cannot fall back to a v1 updater"
+            checked
+                && scope.app_id == new_config.app_id
+                && scope.release_version == new_config.release_version
+                && scope.platform == current_platform()
+                && scope.arch == current_arch(),
+            "V2 installed release identity mismatch"
         );
-        if !checked && CHECKED_NATIVE_ONLY.load(Ordering::Relaxed) {
-            bail!("A checked native initialization is required after encrypted native initialization was attempted");
-        }
-        if config.is_some() {
-            // This previously returned an error, but this happens regularly
-            // with apps that use Firebase Messaging, and logging it as an error
-            // has caused confusion.
-            bail!("Updater already initialized, ignoring second shorebird_init call.");
-        }
-
-        let mut code_cache_path = std::path::PathBuf::from(&app_config.code_cache_dir);
-        code_cache_path.push("downloads");
-        let download_dir = code_cache_path;
-
-        let selection_baseline = if selection_scope
-            .as_ref()
-            .is_some_and(|s| s.runtime_profile == "native-aot")
-        {
-            None
+        anyhow::ensure!(
+            new_config.patch_verification == PatchVerificationMode::Strict
+                && new_config.patch_response_verification
+                    == PatchResponseVerificationMode::Required
+                && new_config.patch_public_key.is_some(),
+            "V2 requires pinned signatures and strict boot verification"
+        );
+        anyhow::ensure!(
+            new_config.patch_decryption_key_provider.is_none(),
+            "V2 cannot use legacy transport keys"
+        );
+        use sha2::{Digest, Sha256};
+        let mut base = if scope.runtime_profile == "native-aot" {
+            anyhow::ensure!(new_config.patch_decryption_key_provider_v2.is_some() && new_config.native_options.encrypted(&new_config), "Native v2 requires a selection-aware provider and supported sealed FD/verified memory route");
+            // Android resolves the actual original libapp.so inside the
+            // installed APK; Apple/native keep their existing base stream.
+            crate::updater::patch_base(&new_config)?
         } else {
-            selection_baseline
+            anyhow::ensure!(
+                new_config.patch_decryption_key_provider_v2.is_none(),
+                "Interpreter v2 owns artifact keys in the engine"
+            );
+            new_config
+                .selection_baseline
+                .as_ref()
+                .context("V2 requires independently supplied original bytecode baseline")?
+                .open()?
         };
-        let new_config = UpdateConfig {
-            selection_scope,
-            selection_baseline,
-            native_options,
-            storage_dir: std::path::PathBuf::from(app_config.app_storage_dir),
-            download_dir,
-            channel: yaml
-                .channel
-                .as_deref()
-                .unwrap_or(DEFAULT_CHANNEL)
-                .to_owned(),
-            auto_update: yaml.auto_update.unwrap_or(true),
-            app_id: yaml.app_id.to_string(),
-            release_version: app_config.release_version.to_string(),
-            libapp_path,
-            base_url: yaml
-                .base_url
-                .as_deref()
-                .unwrap_or(DEFAULT_BASE_URL)
-                .to_owned(),
-            network_hooks,
-            file_provider,
-            patch_public_key: yaml.patch_public_key.to_owned(),
-            patch_decryption_key_provider: crate::encrypted_patch::provider(),
-            patch_decryption_key_provider_v2: crate::encrypted_patch::provider_v2(),
-            patch_verification: admitted.patch_verification,
-            patch_response_verification: admitted.patch_response_verification,
-        };
-        if CHECKED_NATIVE_ONLY.load(Ordering::Relaxed)
-            && !new_config.native_options.encrypted(&new_config)
+        let mut digest = Sha256::new();
+        let mut buffer = [0u8; 8192];
+        loop {
+            let count = std::io::Read::read(&mut base, &mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            digest.update(&buffer[..count]);
+        }
+        anyhow::ensure!(
+            hex::encode(digest.finalize()) == scope.base_artifact_hash,
+            "Compiled v2 baseline does not match installed original bytes"
+        );
+    }
+    new_config.native_options.validate()?;
+    crate::encrypted_patch::validate_config(&new_config)?;
+
+    let validate_current_inputs = |new_config: &UpdateConfig| -> Result<()> {
+        anyhow::ensure!(
+            !selection_v2_required() || new_config.selection_scope.is_some(),
+            "V2 initialization is required"
+        );
+        anyhow::ensure!(
+            new_config.patch_decryption_key_provider.map(|p| p as usize)
+                == crate::encrypted_patch::provider().map(|p| p as usize)
+                && new_config
+                    .patch_decryption_key_provider_v2
+                    .map(|p| p as usize)
+                    == crate::encrypted_patch::provider_v2().map(|p| p as usize),
+            "Key provider changed during initialization"
+        );
+        Ok(())
+    };
+    let host_fingerprint = if needs_host {
+        let probe = host_probe.context("Packaged host readiness required")?;
         {
-            bail!("Encrypted native initialization must complete before this updater can be used");
+            let config = global_config().lock().expect("Config poisoned");
+            config.already_admitted(initialization.as_ref())?;
+            validate_current_inputs(&new_config)?;
+            crate::admission::grant()?;
         }
-        if let Some(scope) = &new_config.selection_scope {
-            scope.validate()?;
+        Some(probe().context("Could not establish packaged application host")?)
+    } else {
+        anyhow::ensure!(
+            host_probe.is_none() || !hardened,
+            "Unexpected packaged host probe"
+        );
+        None
+    };
+
+    let mut config = global_config().lock().expect("Config poisoned");
+    crate::admission::publish_config(installed.mac_resource.as_ref(), || {
+        if config.already_admitted(initialization.as_ref())? {
             anyhow::ensure!(
-                checked
-                    && scope.app_id == new_config.app_id
-                    && scope.release_version == new_config.release_version
-                    && scope.platform == current_platform()
-                    && scope.arch == current_arch(),
-                "V2 installed release identity mismatch"
+                config.host_fingerprint == host_fingerprint,
+                crate::InitError::Incompatible
             );
-            anyhow::ensure!(
-                new_config.patch_verification == PatchVerificationMode::Strict
-                    && new_config.patch_response_verification
-                        == PatchResponseVerificationMode::Required
-                    && new_config.patch_public_key.is_some(),
-                "V2 requires pinned signatures and strict boot verification"
-            );
-            anyhow::ensure!(
-                new_config.patch_decryption_key_provider.is_none(),
-                "V2 cannot use legacy transport keys"
-            );
-            use sha2::{Digest, Sha256};
-            let mut base = if scope.runtime_profile == "native-aot" {
-                anyhow::ensure!(new_config.patch_decryption_key_provider_v2.is_some() && new_config.native_options.encrypted(&new_config), "Native v2 requires a selection-aware provider and supported sealed FD/verified memory route");
-                // Android resolves the actual original libapp.so inside the
-                // installed APK; Apple/native keep their existing base stream.
-                crate::updater::patch_base(&new_config)?
-            } else {
-                anyhow::ensure!(
-                    new_config.patch_decryption_key_provider_v2.is_none(),
-                    "Interpreter v2 owns artifact keys in the engine"
-                );
-                new_config
-                    .selection_baseline
-                    .as_ref()
-                    .context("V2 requires independently supplied original bytecode baseline")?
-                    .open()?
-            };
-            let mut digest = Sha256::new();
-            let mut buffer = [0u8; 8192];
-            loop {
-                let count = std::io::Read::read(&mut base, &mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                digest.update(&buffer[..count]);
-            }
-            anyhow::ensure!(
-                hex::encode(digest.finalize()) == scope.base_artifact_hash,
-                "Compiled v2 baseline does not match installed original bytes"
-            );
+            return Ok(());
         }
-        new_config.native_options.validate()?;
-        crate::encrypted_patch::validate_config(&new_config)?;
-        shorebird_debug!("Updater configured with: {:?}", new_config);
-        // Checked initialization is atomic to every API using with_config.
-        // No configuration is published until crash recovery/migration succeed.
-        if checked {
-            if new_config.native_options.encrypted(&new_config) {
-                CHECKED_NATIVE_ONLY.store(true, Ordering::Relaxed);
-            }
+        validate_current_inputs(&new_config)?;
+        if checked && new_config.native_options.encrypted(&new_config) {
+            CHECKED_NATIVE_ONLY.store(true, Ordering::Release);
+        }
+        if checked || initialization.is_some() {
             crate::updater::handle_prior_boot_failure_for_config(&new_config)?;
             if new_config.native_options.encrypted(&new_config) {
                 let mut state = crate::updater::load_state(&new_config)?;
                 state.lifecycle_mut().retire_plaintext_installed()?;
             }
         }
-        *config = Some(new_config);
-
+        config.value = Some(new_config);
+        config.initialization = initialization;
+        config.host_fingerprint = host_fingerprint;
         Ok(())
     })
 }
@@ -445,17 +567,8 @@ mod tests {
         }
     }
 
-    fn fake_yaml() -> crate::yaml::YamlConfig {
-        crate::yaml::YamlConfig {
-            app_id: "fake_app_id".to_string(),
-            channel: Some("fake_channel".to_string()),
-            auto_update: Some(true),
-            base_url: Some("fake_base_url".to_string()),
-            patch_public_key: None,
-            patch_verification: None,
-            patch_response_verification: None,
-            ..Default::default()
-        }
+    fn fake_yaml() -> &'static str {
+        "app_id: fake_app_id\nchannel: fake_channel\nauto_update: true\nbase_url: fake_base_url\n"
     }
 
     // These tests are serial because they modify global state.
@@ -473,16 +586,7 @@ mod tests {
             },
             Box::new(FakeExternalFileProvider {}),
             "first_path".into(),
-            &crate::yaml::YamlConfig {
-                app_id: "fake_app_id".to_string(),
-                channel: Some("fake_channel".to_string()),
-                auto_update: Some(true),
-                base_url: Some("fake_base_url".to_string()),
-                patch_public_key: Some("patch_public_key".to_string()),
-                patch_verification: None,
-                patch_response_verification: None,
-                ..Default::default()
-            },
+            &format!("{}patch_public_key: patch_public_key\n", fake_yaml()),
             NetworkHooks::default(),
         )?;
 
@@ -513,8 +617,7 @@ mod tests {
     fn set_config_defaults_to_open_self_hosted_server() -> Result<()> {
         testing_reset_config();
 
-        let mut yaml = fake_yaml();
-        yaml.base_url = None;
+        let yaml = fake_yaml().replace("base_url: fake_base_url\n", "");
 
         set_config(
             fake_app_config(),
@@ -540,7 +643,7 @@ mod tests {
             fake_app_config(),
             Box::new(FakeExternalFileProvider {}),
             "first_path".into(),
-            &fake_yaml(),
+            fake_yaml(),
             NetworkHooks::default(),
         )
         .is_ok());
@@ -549,7 +652,7 @@ mod tests {
             fake_app_config(),
             Box::new(FakeExternalFileProvider {}),
             "second_path".into(),
-            &fake_yaml(),
+            fake_yaml(),
             NetworkHooks::default(),
         )
         .is_err());
@@ -571,16 +674,39 @@ mod tests {
             diversified_yaml_text, hardened, hardened_yaml_text, PROFILE_ID,
         };
         use crate::security::{testing_set_compiled_policy, CompiledPolicy, SecurityError};
-        use crate::yaml::{PatchResponseVerificationMode, PatchVerificationMode, YamlConfig};
+        use crate::yaml::{PatchResponseVerificationMode, PatchVerificationMode};
         use crate::{network::NetworkHooks, testing_reset_config, InitError};
         use serial_test::serial;
 
         fn configure(text: &str, checked: bool) -> anyhow::Result<()> {
+            #[cfg(target_os = "macos")]
+            if crate::security::compiled().is_hardened() {
+                let root = tempfile::tempdir()?;
+                let resource = crate::admission::packaged_fixture(root.path(), text.as_bytes());
+                let installed = crate::admission::admit_with_resource(
+                    text.as_bytes(),
+                    None,
+                    Some(Ok(resource)),
+                )?;
+                return super::super::set_config_with_binding(
+                    fake_app_config(),
+                    Box::new(FakeExternalFileProvider {}),
+                    "libapp.so".into(),
+                    &installed,
+                    NetworkHooks::default(),
+                    crate::native_boot::NativeOptions::default(),
+                    checked,
+                    None,
+                    None,
+                    None,
+                    Some(&|| Some([1; 32])),
+                );
+            }
             super::super::set_config_with_native_options(
                 fake_app_config(),
                 Box::new(FakeExternalFileProvider {}),
                 "libapp.so".into(),
-                &YamlConfig::from_yaml(text).map_err(anyhow::Error::msg)?,
+                text,
                 NetworkHooks::default(),
                 crate::native_boot::NativeOptions::default(),
                 checked,
@@ -646,8 +772,8 @@ mod tests {
             for text in &tampered {
                 for checked in [false, true] {
                     testing_reset_config();
-                    testing_set_compiled_policy(Some(hardened()));
-                    refusal(configure(text, checked));
+                    testing_set_compiled_policy(Some(hardened_with_key()));
+                    refusal(configure(&signed_yaml(text), checked));
                     // Nothing is published, so no API can request a key,
                     // report a launch or select a patch.
                     assert!(!published(), "{text}");
@@ -659,7 +785,7 @@ mod tests {
 
         #[serial]
         #[test]
-        fn init_reports_a_typed_security_refusal() {
+        fn unsigned_invalid_policy_reports_missing_manifest() {
             testing_reset_config();
             testing_set_compiled_policy(Some(hardened()));
             let tmp = tempfile::tempdir().unwrap();
@@ -679,7 +805,7 @@ mod tests {
                 "app_id: app\nbase_url: http://localhost:8080",
             );
             testing_reset_config();
-            assert!(matches!(result, Err(InitError::SecurityPolicy(_))));
+            assert_eq!(result, Err(InitError::Integrity("manifest_missing")));
         }
 
         #[serial]
@@ -769,7 +895,7 @@ mod tests {
                     testing_reset_config();
                     testing_set_compiled_policy(Some(hardened_with_key()));
                     assert_eq!(integrity_refusal(configure(text, checked)).code(), *code);
-                    assert_eq!(crate::integrity::status(), *code);
+                    assert_eq!(crate::admission::status(), *code);
                     // Nothing is published: no key provider can be asked,
                     // no launch reported, no patch selected.
                     assert!(!published(), "{code}");
@@ -879,20 +1005,23 @@ mod tests {
             let signed = signed_diversified_yaml(&diversified_yaml_text());
             // Admission refusals: another or no profile, the hardened (v2)
             // build output, a hardened declaration.
-            let admission = [
-                with_other.clone(),
-                diversified_yaml_text()
-                    .replace(&format!("\ndiversification_profile_id: {PROFILE_ID}"), ""),
-                hardened_yaml_text(),
-                signed_hardened_yaml(),
-                signed_diversified_yaml(&with_other),
-            ];
-            for text in &admission {
+            for (text, code) in [
+                (with_other.clone(), "manifest_missing"),
+                (
+                    diversified_yaml_text()
+                        .replace(&format!("\ndiversification_profile_id: {PROFILE_ID}"), ""),
+                    "manifest_missing",
+                ),
+                (hardened_yaml_text(), "manifest_missing"),
+                (signed_hardened_yaml(), "manifest_malformed"),
+                (signed_diversified_yaml(&with_other), "policy_refused"),
+            ] {
                 for checked in [false, true] {
                     testing_reset_config();
                     testing_set_compiled_policy(Some(diversified_with_key()));
-                    refusal(configure(text, checked));
-                    assert!(!published(), "{text}");
+                    assert!(configure(&text, checked).is_err());
+                    assert_eq!(crate::admission::status(), code);
+                    assert!(!published());
                     assert!(crate::updater::next_boot_patch().is_err());
                 }
             }
@@ -919,7 +1048,10 @@ mod tests {
             // A hardened updater refuses the diversified build output.
             testing_reset_config();
             testing_set_compiled_policy(Some(hardened_with_key()));
-            refusal(configure(&signed, false));
+            assert_eq!(
+                integrity_refusal(configure(&signed, false)).code(),
+                "manifest_malformed"
+            );
             assert!(!published());
             // So does a legacy one.
             testing_reset_config();

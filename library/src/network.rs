@@ -97,6 +97,7 @@ fn send_control_request(
 ) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
     let policy = crate::security::compiled();
     crate::security::check_origin(&policy, url)?;
+    crate::admission::grant()?;
     let result = bounded_agent(policy.transport_rule(), METADATA_TIMEOUT)
         .post(url)
         .send_json(request);
@@ -179,6 +180,7 @@ fn bounded_artifact_response(
         if resume_from > 0 {
             request = request.header(header::RANGE, format!("bytes={resume_from}-"));
         }
+        crate::admission::grant()?;
         let response = match request.call() {
             Err(ureq::Error::StatusCode(416)) if resume_from > 0 => {
                 return Err(invalid_download(
@@ -739,6 +741,7 @@ pub fn send_patch_event(event: PatchEvent, config: &UpdateConfig) -> anyhow::Res
 
     let report_event_fn = config.network_hooks.report_event_fn;
     let url = &patches_events_url(&config.base_url);
+    crate::admission::grant()?;
     report_event_fn(url, request)
 }
 
@@ -751,6 +754,7 @@ pub fn download_to_path(
     resume_from: u64,
     limit: u64,
 ) -> anyhow::Result<DownloadResult> {
+    crate::admission::grant()?;
     shorebird_info!("Downloading patch artifact");
     // Download URLs come from the server response, not from the admitted
     // base_url, so a hardened release checks each one before any request.
@@ -759,10 +763,12 @@ pub fn download_to_path(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).with_file_context(FileOperation::CreateDir, parent)?;
     }
+    crate::admission::grant()?;
     let result = match network_hooks.download_to_path_fn {
         Some(download) => download(url, path, resume_from),
         None => download_to_path_default(url, path, resume_from, limit, TRANSFER_TIMEOUT),
     }?;
+    crate::admission::grant()?;
     shorebird_info!(
         "Downloaded patch to: {:?} ({} bytes)",
         path,

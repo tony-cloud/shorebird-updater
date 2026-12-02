@@ -107,6 +107,64 @@ pub(crate) fn reconstruct_memory(
     output.verify(patch, size, config.patch_public_key.as_deref())
 }
 
+pub(crate) enum NativeImage {
+    Sealed(File),
+    Memory(VerifiedMemory),
+}
+
+/// Copy the installed plaintext into an anonymous loader source, then verify
+/// the bounded, immutable bytes against the authenticated delivery.
+pub(crate) fn copy_installed_image(
+    config: &UpdateConfig,
+    patch: &Patch,
+    path: &Path,
+    size: u64,
+) -> Result<NativeImage> {
+    ensure!(
+        size > 0 && size <= config.native_options.max_image_bytes,
+        ResourceLimit
+    );
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut input = options.open(path)?;
+    let metadata = input.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.len() == size,
+        crate::UpdateError::CorruptPatch
+    );
+    let mut copy = |output: &mut dyn Write| -> Result<()> {
+        let copied = std::io::copy(&mut (&mut input).take(size), output)?;
+        ensure!(
+            copied == size && input.read(&mut [0; 1])? == 0,
+            crate::UpdateError::CorruptPatch
+        );
+        Ok(())
+    };
+    match config.native_options.capability {
+        1 => {
+            let mut file = create_source()?;
+            copy(&mut file)?;
+            seal_and_verify(&mut file, patch, size, config)?;
+            Ok(NativeImage::Sealed(file))
+        }
+        2 => {
+            let mut writer = MemoryWriter::new(size, config.native_options.max_image_bytes)?;
+            copy(&mut writer)?;
+            Ok(NativeImage::Memory(writer.verify(
+                patch,
+                size,
+                config.patch_public_key.as_deref(),
+            )?))
+        }
+        _ => anyhow::bail!(TransportUnavailable),
+    }
+}
+
 pub(crate) struct BoundedHashWriter<W> {
     inner: W,
     limit: u64,

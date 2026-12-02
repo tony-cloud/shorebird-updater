@@ -16,12 +16,10 @@ use dyn_clone::DynClone;
 
 use crate::cache::lifecycle::{self, BadReason, DownloadAction, SkipReason};
 use crate::cache::{PatchInfo, UpdaterState};
-use crate::config::{set_config, with_config, UpdateConfig};
+use crate::config::{with_config, UpdateConfig};
 use crate::events::{EventType, PatchEvent};
-use crate::logging::init_logging;
 use crate::network::{download_to_path, patches_check_url, NetworkHooks, PatchCheckRequest};
 use crate::updater_lock::{with_updater_thread_lock, UpdaterLockState};
-use crate::yaml::YamlConfig;
 
 // Expose testing_reset_config for in-crate unit tests (under #[cfg(test)])
 // and for the `library_test_hooks` sibling crate (under feature = "test-hooks").
@@ -72,6 +70,7 @@ pub enum ShouldInstallPatchCheckResult {
 pub enum InitError {
     InvalidArgument(String, String),
     AlreadyInitialized,
+    Incompatible,
     FailedToCleanUpFailedPatch,
     /// The bundled configuration does not satisfy the compiled security
     /// policy. The updater stays unusable; the app runs its bundled base.
@@ -91,6 +90,7 @@ impl Display for InitError {
             InitError::InvalidArgument(name, value) => {
                 write!(f, "Invalid Argument: {name} -> {value}")
             }
+            InitError::Incompatible => write!(f, "Incompatible repeated updater initialization"),
             InitError::AlreadyInitialized => write!(f, "Shorebird has already been initialized."),
             InitError::FailedToCleanUpFailedPatch => {
                 write!(f, "Failed to clean up after a failed patch.")
@@ -346,33 +346,58 @@ pub fn init(
     #[cfg(any(target_os = "android", test))]
     use crate::android::libapp_path_from_settings;
 
-    init_logging();
-    let config = YamlConfig::from_yaml(yaml)
-        .map_err(|err| InitError::InvalidArgument("yaml".to_string(), err.to_string()))?;
-
-    let libapp_path = libapp_path_from_settings(&app_config.original_libapp_paths)?;
-    shorebird_debug!("libapp_path: {:?}", libapp_path);
-    let set_config_result = set_config(
-        app_config,
-        file_provider,
-        libapp_path,
-        &config,
-        NetworkHooks::default(),
-    );
-
-    // set_config will return an error if the config is already initialized. This should not cause
-    // init to fail.
-    if let Err(error) = set_config_result {
-        if let Some(refusal) = error.downcast_ref::<crate::security::SecurityError>() {
-            return Err(InitError::SecurityPolicy(refusal.to_string()));
-        }
-        if let Some(failure) = error.downcast_ref::<crate::integrity::IntegrityFailure>() {
-            return Err(InitError::Integrity(failure.code()));
-        }
-        return Err(InitError::AlreadyInitialized);
+    let result = (|| {
+        let installed = crate::admission::admit(yaml.as_bytes(), None).map_err(|error| {
+            if error.is::<InitError>() {
+                error
+                    .downcast::<InitError>()
+                    .expect("Checked initialization failure")
+            } else if crate::security::compiled().is_hardened() {
+                InitError::Integrity(crate::admission::last_status())
+            } else if let Some(policy) = error.downcast_ref::<crate::security::SecurityError>() {
+                InitError::SecurityPolicy(policy.to_string())
+            } else {
+                InitError::InvalidArgument("yaml".into(), error.to_string())
+            }
+        })?;
+        installed.require_route(false).map_err(|_| {
+            InitError::InvalidArgument(
+                "selection_protocol".into(),
+                "Checked v2 initialization required".into(),
+            )
+        })?;
+        let libapp_path = libapp_path_from_settings(&app_config.original_libapp_paths)?;
+        crate::config::set_config_with_binding(
+            app_config,
+            file_provider,
+            libapp_path,
+            &installed,
+            NetworkHooks::default(),
+            crate::native_boot::NativeOptions::default(),
+            true,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map_err(|error| {
+            error
+                .downcast::<InitError>()
+                .unwrap_or(InitError::FailedToCleanUpFailedPatch)
+        })
+    })();
+    let requested = match &result {
+        Ok(()) if crate::security::compiled().is_hardened() => "ok",
+        Ok(()) => "not_checked",
+        Err(InitError::Integrity(code)) => code,
+        Err(InitError::Incompatible | InitError::AlreadyInitialized) => "incompatible_init",
+        Err(_) => "configuration_refused",
+    };
+    let actual = crate::admission::record(requested);
+    if actual != requested {
+        return Err(InitError::Integrity(actual));
     }
-
-    handle_prior_boot_failure_if_necessary()
+    result
 }
 
 /// If, at initialization time, we detect that we were in the process of booting a patch, report a
@@ -486,7 +511,9 @@ pub fn check_for_downloadable_update(channel: Option<&str>) -> anyhow::Result<bo
         ))
     })?;
 
+    crate::admission::grant()?;
     let response = request_fn(&url, request.clone())?;
+    crate::admission::grant()?;
     crate::response_auth::verify_response(&request, &response, &response_config)?;
     shorebird_debug!("Patch check response: {:?}", response);
 
@@ -555,6 +582,10 @@ impl ReadSeek for fs::File {}
 // FIXME: these patch_base functions should move to platform-specific modules where they can all be tested.
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn patch_base(config: &UpdateConfig) -> anyhow::Result<Box<dyn ReadSeek>> {
+    #[cfg(target_os = "linux")]
+    if let Some(file) = &config.protected_original {
+        return Ok(Box::new(crate::integrity::reopen_linux_file(file)?));
+    }
     if let Some(baseline) = &config.selection_baseline {
         return baseline.open();
     }
@@ -605,6 +636,10 @@ fn macos_patch_base(
     not(target_os = "android")
 ))]
 pub(crate) fn patch_base(config: &UpdateConfig) -> anyhow::Result<Box<dyn ReadSeek>> {
+    #[cfg(target_os = "linux")]
+    if let Some(file) = &config.protected_original {
+        return Ok(Box::new(crate::integrity::reopen_linux_file(file)?));
+    }
     if let Some(baseline) = &config.selection_baseline {
         return baseline.open();
     }
@@ -665,7 +700,9 @@ fn update_internal(_: &UpdaterLockState, channel: Option<&str>) -> anyhow::Resul
 
     // Check for update.
     let patch_check_request_fn = &(config.network_hooks.patch_check_request_fn);
+    crate::admission::grant()?;
     let response = patch_check_request_fn(&patches_check_url(&config.base_url), request.clone())?;
+    crate::admission::grant()?;
     crate::response_auth::verify_response(&request, &response, &config)?;
     shorebird_info!("Patch check response: {:?}", response);
 
@@ -1941,6 +1978,10 @@ pub fn running_patch() -> anyhow::Result<Option<PatchInfo>> {
 
 pub fn report_launch_start() -> anyhow::Result<()> {
     shorebird_info!("Reporting launch start.");
+    if crate::security::compiled().is_hardened() {
+        // Final engine source commitment records the authenticated patch.
+        return crate::admission::grant();
+    }
     if crate::config::launch_deferred() {
         return Ok(());
     }
@@ -1984,6 +2025,12 @@ pub fn report_launch_start() -> anyhow::Result<()> {
 /// This will mark the patch as bad and activate the next best patch.
 pub fn report_launch_failure() -> anyhow::Result<()> {
     shorebird_info!("Reporting failed launch.");
+    if crate::security::compiled().is_hardened() {
+        anyhow::ensure!(
+            crate::admission::source_committed(),
+            "No committed application source"
+        );
+    }
     if crate::config::launch_deferred() {
         return Ok(());
     }
@@ -2050,12 +2097,20 @@ pub fn report_launch_deferred(expected_patch_path: &Path) -> anyhow::Result<()> 
             );
             return Ok(());
         }
-        let patch = state
-            .currently_booting_patch()
-            .context("No interpreter boot to defer")?;
+        let patch = match state.currently_booting_patch() {
+            Some(patch) if running == Some(patch.number) => patch,
+            None if crate::security::compiled().is_hardened()
+                && !crate::admission::source_committed() =>
+            {
+                state
+                    .next_boot_patch()
+                    .context("No staged interpreter candidate to defer")?
+            }
+            _ => anyhow::bail!("No matching interpreter boot to defer"),
+        };
         anyhow::ensure!(
-            running == Some(patch.number) && patch.path == expected_patch_path,
-            "Deferred interpreter source does not match the current boot"
+            patch.path == expected_patch_path,
+            "Deferred interpreter source does not match current boot"
         );
         state.lifecycle_mut().abort_boot_retryable(patch.number)?;
         crate::config::mark_launch_deferral_persisted();
@@ -2077,6 +2132,12 @@ pub fn report_launch_deferred(expected_patch_path: &Path) -> anyhow::Result<()> 
 
 pub fn report_launch_success() -> anyhow::Result<()> {
     shorebird_info!("Reporting successful launch.");
+    if crate::security::compiled().is_hardened() {
+        anyhow::ensure!(
+            crate::admission::source_committed(),
+            "No committed application source"
+        );
+    }
     if crate::config::launch_deferred() {
         return Ok(());
     }

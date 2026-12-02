@@ -12,6 +12,9 @@ mod security_inputs;
 // <https://doc.rust-lang.org/cargo/reference/build-scripts.html>
 // <https://doc.rust-lang.org/cargo/reference/build-script-examples.html>
 fn main() {
+    // GN supplies this cfg only to the final staticlib rustc invocation.
+    // Header generation always scans the same private bridge source.
+    println!("cargo:rustc-check-cfg=cfg(shorebird_engine_static)");
     let crate_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
 
     // Each header is generated from a single source file. cbindgen scans
@@ -31,6 +34,12 @@ fn main() {
         "src/c_api/engine.rs",
         "include/updater_engine.h",
     );
+    generate_header(
+        &crate_dir,
+        "cbindgen_admission.toml",
+        "src/c_api/admission.rs",
+        "include/updater_admission.h",
+    );
     generate_compiled_security_policy();
 }
 
@@ -46,6 +55,7 @@ fn generate_compiled_security_policy() {
         "Cargo.toml",
         "cbindgen_dart.toml",
         "cbindgen_engine.toml",
+        "cbindgen_admission.toml",
         "src",
     ] {
         println!("cargo:rerun-if-changed={path}");

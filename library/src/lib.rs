@@ -9,6 +9,7 @@ mod logging_macros;
 pub mod c_api;
 
 // Declare other .rs file/module exists, but make them private.
+mod admission;
 mod cache;
 mod config;
 mod encrypted_patch;

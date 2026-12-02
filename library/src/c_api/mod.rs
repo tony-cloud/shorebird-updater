@@ -1,27 +1,32 @@
 // This module translates the updater library's types into C types.
 //
-// The C surface is split into two submodules, each fully self-contained:
+// The C surface is split into three self-contained submodules:
 //   - `dart`   — stable surface consumed by `package:shorebird_code_push`
 //                (header: `include/updater_dart.h`, driven by ffigen).
 //   - `engine` — surface consumed only by Shorebird's Flutter engine
 //                (header: `include/updater_engine.h`, no stability guarantee).
+//   - `admission` is the private startup bridge built only into the engine staticlib.
 //
 // Each submodule defines the `pub extern "C"` items it exports plus any C
 // types those items reference. cbindgen scans the submodule files directly
 // (see `build.rs`) — there is no cross-bucket exclusion list, and a new
 // function added to one bucket cannot leak into the other bucket's header.
 //
-// Items in this file are private Rust helpers shared between the two
-// buckets. They are not `extern "C"`, so cbindgen never emits them.
+// Items in this file are private Rust helpers shared between these
+// submodules. They are not `extern "C"`, so cbindgen never emits them.
 //
 // Engine-side usage lives at `engine/src/flutter/shell/common/shorebird/updater.cc`
 // in the open Flutter fork: <https://github.com/tony-cloud/flutter>.
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
+#[cfg(any(shorebird_engine_static, test))]
+pub(crate) mod admission;
 pub(crate) mod c_file;
 pub mod dart;
 pub mod engine;
+#[cfg(test)]
+mod installed_yaml_tests;
 
 #[cfg(test)]
 pub use self::dart::*;
