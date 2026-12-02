@@ -338,6 +338,343 @@ fn signed_v2_refuses_each_weaker_first_initializer_and_allows_corrected_checked_
     crate::testing_reset_config();
 }
 
+#[cfg(target_os = "macos")]
+mod persisted_v2_boot {
+    use super::*;
+    use crate::cache::lifecycle::{PatchState, ReleasePointers};
+    use crate::selection_v2::{
+        verify_response, Activation, Delivery, Descriptor, Fallback, RequestContext,
+        SelectionJournal, Target,
+    };
+    use base64::{prelude::BASE64_STANDARD, Engine};
+    use serde_json::{json, Value};
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    const CHILD_ROOT: &str = "SHOREBIRD_TEST_PERSISTED_V2_BOOT_ROOT";
+    const CHILD_EXPECTED: &str = "SHOREBIRD_TEST_PERSISTED_V2_BOOT_EXPECTED";
+    const APP_DATA: &[u8] = b"retained application data";
+
+    fn stage_signed_selection() -> String {
+        crate::config::with_config(|config| {
+            let mut state = crate::updater::load_state(config)?;
+            let scope = config
+                .selection_scope
+                .as_ref()
+                .unwrap()
+                .for_client(&state.client_id());
+            let request = RequestContext::new(&scope, None, 0, None)?;
+            let hash = hex::encode(Sha256::digest(PATCH));
+            let delivery = Delivery {
+                number: "1".into(),
+                hash: hash.clone(),
+                download_url: "https://updates.example.com/1".into(),
+                hash_signature: crate::test_utils::sign_test_message(hash.as_bytes()),
+                encryption: None,
+            };
+            let selection = Descriptor {
+                epoch: "1".into(),
+                scope: scope.clone(),
+                channel: request.channel.clone(),
+                variant_id: "pro".into(),
+                license_type: "pro".into(),
+                entitlement_revision: "boot-fixture".into(),
+                target: Target {
+                    kind: "patch".into(),
+                    patch_number: Some(delivery.number.clone()),
+                    artifact_hash: Some(hash),
+                    encryption: "artifact-aes-256-gcm".into(),
+                    artifact_key_id: Some("test-key".into()),
+                },
+                not_before: "0".into(),
+                offline_valid_until: None,
+                fallback: Fallback {
+                    kind: "base".into(),
+                    variant_id: "free".into(),
+                    license_type: "free".into(),
+                },
+            };
+            let digest = selection.digest()?;
+            let payload = serde_json::to_vec(&json!({
+                "version": 2, "request": request, "selection": selection,
+                "selection_digest": digest, "delivery": delivery,
+            }))?;
+            let response = serde_json::to_vec(&json!({
+                "version": 2, "selection": selection, "selection_digest": digest,
+                "delivery": delivery, "authentication": {
+                    "signature": crate::test_utils::sign_test_message(&payload),
+                    "payload": BASE64_STANDARD.encode(&payload),
+                },
+            }))?;
+            let key = config.patch_public_key.as_deref().unwrap();
+            let grant = verify_response(&response, &request, &scope, key)?;
+
+            let cache = state.lifecycle_mut();
+            let path = cache.installed_artifact_path(1);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, PATCH)?;
+            cache.write_state(
+                1,
+                &PatchState::Installed {
+                    size: PATCH.len() as u64,
+                    signature: Some(delivery.hash_signature),
+                },
+            )?;
+            let (_, activation) = SelectionJournal::new(&config.storage_dir, &scope)?.accept(
+                &grant,
+                &scope,
+                key,
+                crate::time::unix_timestamp(),
+            )?;
+            assert_eq!(activation, Activation::Patch);
+            Ok(digest)
+        })
+        .unwrap()
+    }
+
+    fn empty_source() -> ShorebirdBootSource {
+        ShorebirdBootSource {
+            struct_size: size_of::<ShorebirdBootSource>(),
+            kind: 0,
+            selection_id: 0,
+            patch_number: 0,
+            image_size: 0,
+            fd: -1,
+            path: std::ptr::null_mut(),
+        }
+    }
+
+    fn selected_patch(digest: &str) -> u64 {
+        let mut source = empty_source();
+        assert!(unsafe { shorebird_prepare_boot_source(&mut source) });
+        assert_eq!(source.patch_number, 1);
+        assert!(!source.path.is_null());
+        let path = unsafe { CStr::from_ptr(source.path) }.to_str().unwrap();
+        assert_eq!(fs::read(path).unwrap(), PATCH);
+        let id = source.selection_id;
+        unsafe { shorebird_release_boot_source(&mut source) };
+
+        let context = shorebird_boot_selection_context_json(id);
+        assert!(!context.is_null());
+        let value = serde_json::from_slice::<Value>(unsafe { CStr::from_ptr(context) }.to_bytes());
+        unsafe { shorebird_free_string(context) };
+        assert_eq!(value.unwrap()["selection_digest"], digest);
+        id
+    }
+
+    fn commit_patch(digest: &str) -> u64 {
+        let id = selected_patch(digest);
+        assert!(shorebird_begin_boot_source(id));
+        let identity: Vec<_> = [b'S']
+            .into_iter()
+            .chain(id.to_be_bytes())
+            .chain(Sha256::digest(PATCH))
+            .collect();
+        assert!(unsafe {
+            shorebird_commit_load_source(false, identity.as_ptr(), identity.len(), false)
+        });
+        id
+    }
+
+    fn boot_record(root: &Path) -> ReleasePointers {
+        serde_json::from_slice(&fs::read(root.join("pointers.json")).unwrap()).unwrap()
+    }
+
+    fn assert_successful_boot(root: &Path) {
+        let boot = boot_record(root);
+        assert_eq!(boot.last_booted_patch, Some(1));
+        assert_eq!(boot.currently_booting_patch, None);
+        assert_eq!(boot.boot_started_at, None);
+    }
+
+    fn assert_scope_refusal(root: &Path, raw: &CStr, compiled_scope: &CStr) {
+        let mut wrong: Value = serde_json::from_slice(compiled_scope.to_bytes()).unwrap();
+        wrong["release_version"] = json!("other-release");
+        let wrong = CString::new(wrong.to_string()).unwrap();
+        let probed = std::cell::Cell::new(false);
+        assert!(!init_host(
+            root,
+            2,
+            raw.as_ptr(),
+            wrong.as_ptr(),
+            Some(&|| {
+                probed.set(true);
+                None
+            })
+        ));
+        assert!(!probed.get());
+        assert_eq!(status(), "configuration_refused");
+        assert!(shorebird_admission_open());
+    }
+
+    #[test]
+    #[serial]
+    fn ordinary_scope_refusal_preserves_committed_v2_boot_across_processes() {
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = Path::new(&root);
+            let expected = std::env::var(CHILD_EXPECTED).unwrap();
+            let (installation, digest) = expected.split_once('/').unwrap();
+            crate::security::testing_set_compiled_policy(Some(hardened_with_key()));
+            assert!(!shorebird_dynamic_operation_allowed());
+            assert_successful_boot(root);
+            assert!(init_admitted(
+                root,
+                2,
+                yaml(true).as_ptr(),
+                scope().as_ptr()
+            ));
+            assert_eq!(crate::installation_id().unwrap(), installation);
+            assert_eq!(fs::read(root.join("app.data")).unwrap(), APP_DATA);
+            assert_successful_boot(root);
+            crate::updater::with_state(|state| {
+                assert!(!state.is_known_bad_patch(1));
+                assert!(matches!(
+                    state.lifecycle().read_state(1),
+                    Some(PatchState::Installed { .. })
+                ));
+                Ok(())
+            })
+            .unwrap();
+            selected_patch(digest);
+            println!(
+                "Cold process {} reopened successful PATCH 1",
+                std::process::id()
+            );
+            return;
+        }
+
+        reset();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let raw = yaml(true);
+        let compiled_scope = scope();
+        assert_scope_refusal(root, &raw, &compiled_scope);
+        assert!(!shorebird_dynamic_operation_allowed());
+        assert!(!unsafe { shorebird_prepare_boot_source(&mut empty_source()) });
+
+        assert!(init_admitted(
+            root,
+            2,
+            raw.as_ptr(),
+            compiled_scope.as_ptr()
+        ));
+        crate::network::testing_set_network_hooks(
+            |_, _| panic!("boot success must not check for updates"),
+            crate::network::UNEXPECTED_DOWNLOAD,
+            |_, event| {
+                assert_eq!(
+                    event.event.identifier,
+                    crate::events::EventType::PatchInstallSuccess
+                );
+                Ok(())
+            },
+        );
+        let installation = crate::installation_id().unwrap();
+        fs::write(root.join("app.data"), APP_DATA).unwrap();
+        let digest = stage_signed_selection();
+        let id = commit_patch(&digest);
+        let in_progress = boot_record(root);
+        assert_eq!(in_progress.currently_booting_patch, Some(1));
+        assert_eq!(in_progress.last_booted_patch, None);
+
+        assert_scope_refusal(root, &raw, &compiled_scope);
+        assert_eq!(boot_record(root), in_progress);
+        assert_eq!(selected_patch(&digest), id);
+        assert_eq!(crate::installation_id().unwrap(), installation);
+        shorebird_report_launch_success();
+        assert_successful_boot(root);
+
+        let selector = concat!(
+            module_path!(),
+            "::ordinary_scope_refusal_preserves_committed_v2_boot_across_processes"
+        );
+        let (_, selector) = selector.split_once("::").unwrap();
+        let log = root.join("cold-boot.log");
+        let output = fs::File::create(&log).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", selector, "--nocapture"])
+            .env(CHILD_ROOT, root)
+            .env(CHILD_EXPECTED, format!("{installation}/{digest}"))
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let exit = loop {
+            if let Some(exit) = child.try_wait().unwrap() {
+                break exit;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!(
+                    "cold process timed out: {}",
+                    fs::read_to_string(&log).unwrap()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let output = fs::read_to_string(log).unwrap();
+        assert!(exit.success(), "cold process failed: {output}");
+        assert!(
+            output.contains(&format!(
+                "Cold process {} reopened successful PATCH 1",
+                child.id()
+            )),
+            "{output}"
+        );
+        print!("{output}");
+        crate::testing_reset_config();
+    }
+
+    #[test]
+    #[serial]
+    fn sticky_integrity_refusal_vetoes_committed_v2_boot_reporting() {
+        reset();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let raw = yaml(true);
+        let compiled_scope = scope();
+        assert!(init_admitted(
+            root,
+            2,
+            raw.as_ptr(),
+            compiled_scope.as_ptr()
+        ));
+        let id = commit_patch(&stage_signed_selection());
+        let in_progress = boot_record(root);
+        assert_eq!(in_progress.currently_booting_patch, Some(1));
+
+        let bad = b"app_id: app\0unexpected";
+        unsafe {
+            shorebird_admit_installed_yaml(
+                bad.as_ptr(),
+                bad.len(),
+                c"hardened".as_ptr(),
+                std::ptr::null(),
+            );
+        }
+        assert_eq!(status(), "invalid_yaml");
+        assert!(!init_admitted(
+            root,
+            2,
+            raw.as_ptr(),
+            compiled_scope.as_ptr()
+        ));
+        assert_eq!(status(), "invalid_yaml");
+        assert!(!shorebird_dynamic_operation_allowed());
+        assert!(!shorebird_should_auto_update());
+        assert!(!shorebird_begin_boot_source(id));
+        assert!(!unsafe { shorebird_prepare_boot_source(&mut empty_source()) });
+        shorebird_report_launch_success();
+        shorebird_report_launch_failure();
+        assert_eq!(boot_record(root), in_progress);
+        crate::testing_reset_config();
+    }
+}
+
 #[test]
 #[serial]
 fn all_initializers_check_raw_bytes_before_bad_options_or_scope_and_before_repeats() {
