@@ -211,10 +211,15 @@ pub(crate) fn check(config: &UpdateConfig) -> Result<bool> {
             selected.native(),
         )
     })?;
-    config::with_config(|config| {
-        let state = updater::load_state_unselected(config)?;
-        Ok(!selected.quarantined(&state, number) && !content_ready(&selected, &state, number)?)
-    })
+    let state = config::with_config(updater::load_state_unselected)?;
+    if selected.quarantined(&state, number) {
+        return Ok(false);
+    }
+    if !content_ready(&selected, &state, number)? {
+        return Ok(true);
+    }
+    // Cached interpreter bytes still need a provisioned key for the current grant.
+    Ok(!selected.native() && !provisioning::has_cached_interpreter_key(&installed, &selected)?)
 }
 
 pub(crate) fn update(config: &UpdateConfig) -> Result<UpdateStatus> {
@@ -263,10 +268,11 @@ pub(crate) fn update(config: &UpdateConfig) -> Result<UpdateStatus> {
     })?;
     if content_ready(&selected, &state, number)? {
         // A new grant for the same interpreter artifact needs its own key.
-        let _key =
+        let key =
             provisioning::grant_key(&installed, &selected, selected.native(), true, || Ok(None))?;
         return Ok(
             if previous != Some(number)
+                || (!selected.native() && key.provisioned)
                 || prior.is_none_or(|p| !provisioning::matches_selection(&p, &selected, false))
             {
                 UpdateStatus::UpdateInstalled
@@ -462,7 +468,7 @@ fn native_image(
         UpdateError::CorruptPatch
     );
 
-    let secret = provisioning::grant_key(installed, selected, true, provision, || Ok(None))?;
+    let secret = provisioning::grant_key(installed, selected, true, provision, || Ok(None))?.secret;
     let nonce: [u8; 12] = unb64(&encryption["nonce"], 12, true)?
         .try_into()
         .map_err(|_| super::Error::Malformed)?;
@@ -628,9 +634,10 @@ pub(crate) fn resolve_interpreter(
     selected: &Selection,
     staged_revision: impl Fn() -> Result<u64>,
 ) -> Result<crate::installation_provider::Secret> {
-    provisioning::grant_key(&Installed::new(config)?, selected, false, true, || {
+    let key = provisioning::grant_key(&Installed::new(config)?, selected, false, true, || {
         staged_revision().map(Some)
-    })
+    })?;
+    Ok(key.secret)
 }
 
 #[cfg(test)]

@@ -260,13 +260,40 @@ pub(super) fn check_point(
     Ok(revision)
 }
 
+#[derive(Debug)]
+struct CachedGrantKeyMissing;
+
+impl std::fmt::Display for CachedGrantKeyMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("key_unavailable")
+    }
+}
+
+impl std::error::Error for CachedGrantKeyMissing {}
+
+pub(super) struct GrantKey {
+    pub secret: Secret,
+    pub provisioned: bool,
+}
+
+pub(super) fn has_cached_interpreter_key(
+    installed: &Installed<'_>,
+    selected: &Selection,
+) -> Result<bool> {
+    match grant_key(installed, selected, false, false, || Ok(None)) {
+        Ok(_) => Ok(true),
+        Err(err) if err.is::<CachedGrantKeyMissing>() => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 pub(super) fn grant_key(
     installed: &Installed<'_>,
     selected: &Selection,
     native: bool,
     provision: bool,
     staged_revision: impl Fn() -> Result<Option<u64>>,
-) -> Result<Secret> {
+) -> Result<GrantKey> {
     let _operation = Operation::enter()?;
     let provider = installation_provider::get()?;
     let selection = &selected.online.payload;
@@ -319,11 +346,15 @@ pub(super) fn grant_key(
         Ok(now)
     };
     revalidate()?;
-    if let Some(key) = provider.read(&handle)? {
-        revalidate()?;
-        return Ok(key);
+    let cached = provider.read(&handle)?;
+    revalidate()?;
+    if let Some(secret) = cached {
+        return Ok(GrantKey {
+            secret,
+            provisioned: false,
+        });
     }
-    ensure!(provision, "key_unavailable");
+    ensure!(provision, CachedGrantKeyMissing);
     let request = json!({
         "version": 3,
         "action": action,
@@ -373,5 +404,8 @@ pub(super) fn grant_key(
     revalidate()?;
     provider.write(&handle, &key)?;
     revalidate()?;
-    Ok(key)
+    Ok(GrantKey {
+        secret: key,
+        provisioned: true,
+    })
 }

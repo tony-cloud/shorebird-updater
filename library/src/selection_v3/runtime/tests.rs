@@ -2,20 +2,24 @@ use super::*;
 use crate::{
     c_api::{
         admission::shorebird_resolve_interpreter_key_v3,
+        dart,
         engine::{shorebird_set_installation_key_provider_v3, ShorebirdInstallationKeyProviderV3},
     },
     integrity, native_boot,
-    network::{DownloadResult, NetworkHooks},
+    network::{v3_testing, DownloadResult, NetworkHooks, V3Control},
     selection_v3::{self, installed::Package},
     yaml::{PatchResponseVerificationMode, PatchVerificationMode, YamlConfig},
     ExternalFileProvider, ReadSeek,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use p256::elliptic_curve::PrimeField;
 use serial_test::serial;
 use std::{
+    cell::{Cell, RefCell},
     ffi::{c_char, c_void, CStr},
+    rc::Rc,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -61,6 +65,8 @@ struct Provider {
     operations: AtomicUsize,
     key_reads: AtomicUsize,
     key_creates: AtomicUsize,
+    allow_provisioning: AtomicBool,
+    point_unavailable: AtomicBool,
     cached: Mutex<Option<(String, [u8; 32])>>,
     during_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -75,6 +81,9 @@ unsafe extern "C" fn point(context: *mut c_void, create: bool, output: *mut u8) 
     if create {
         provider.key_creates.fetch_add(1, Ordering::SeqCst);
     }
+    if provider.point_unavailable.load(Ordering::SeqCst) {
+        return false;
+    }
     let public = STANDARD
         .decode(
             doc("manifest.json")["known_values"]["p256_public_point_base64"]
@@ -85,11 +94,46 @@ unsafe extern "C" fn point(context: *mut c_void, create: bool, output: *mut u8) 
     unsafe { std::ptr::copy_nonoverlapping(public.as_ptr(), output, 65) };
     true
 }
-unsafe extern "C" fn sign(context: *mut c_void, _: *const u8, _: usize, _: *mut u8) -> bool {
-    provider_context(context)
-        .operations
-        .fetch_add(1, Ordering::SeqCst);
-    false
+fn fixture_proof(message: &[u8]) -> Option<[u8; 64]> {
+    // The public P-256 private scalar from selection_v3_fixtures.py.
+    let mut scalar = [0; 32];
+    scalar[16..].copy_from_slice(&0x4101D29BC2054731594EC4CA053842_u128.to_be_bytes());
+    let point = STANDARD
+        .decode(doc("keys/installation-point.json").as_str()?)
+        .ok()?;
+    let rng = ring::rand::SystemRandom::new();
+    let key = ring::signature::EcdsaKeyPair::from_private_key_and_public_key(
+        &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        &scalar,
+        &point,
+        &rng,
+    )
+    .ok()?;
+    let mut signature: [u8; 64] = key.sign(&rng, message).ok()?.as_ref().try_into().ok()?;
+    let s: [u8; 32] = signature[32..].try_into().ok()?;
+    let s_scalar = Option::<p256::Scalar>::from(p256::Scalar::from_repr(s.into()))?;
+    let negated: [u8; 32] = (-s_scalar).to_bytes().into();
+    signature[32..].copy_from_slice(&s.min(negated));
+    Some(signature)
+}
+
+unsafe extern "C" fn sign(
+    context: *mut c_void,
+    message: *const u8,
+    length: usize,
+    output: *mut u8,
+) -> bool {
+    let provider = provider_context(context);
+    provider.operations.fetch_add(1, Ordering::SeqCst);
+    if !provider.allow_provisioning.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Some(signature) = fixture_proof(unsafe { std::slice::from_raw_parts(message, length) })
+    else {
+        return false;
+    };
+    unsafe { std::ptr::copy_nonoverlapping(signature.as_ptr(), output, signature.len()) };
+    true
 }
 unsafe extern "C" fn read(context: *mut c_void, name: *const c_char, output: *mut u8) -> bool {
     let provider = provider_context(context);
@@ -109,11 +153,18 @@ unsafe extern "C" fn read(context: *mut c_void, name: *const c_char, output: *mu
     unsafe { std::ptr::copy_nonoverlapping(key.as_ptr(), output, 32) };
     true
 }
-unsafe extern "C" fn write(context: *mut c_void, _: *const c_char, _: *const u8) -> bool {
-    provider_context(context)
-        .operations
-        .fetch_add(1, Ordering::SeqCst);
-    false
+unsafe extern "C" fn write(context: *mut c_void, name: *const c_char, input: *const u8) -> bool {
+    let provider = provider_context(context);
+    provider.operations.fetch_add(1, Ordering::SeqCst);
+    if !provider.allow_provisioning.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Ok(handle) = unsafe { CStr::from_ptr(name) }.to_str() else {
+        return false;
+    };
+    let key = unsafe { *input.cast::<[u8; 32]>() };
+    *provider.cached.lock().unwrap() = Some((handle.to_owned(), key));
+    true
 }
 unsafe extern "C" fn delete(context: *mut c_void, _: *const c_char) -> bool {
     provider_context(context)
@@ -385,6 +436,209 @@ fn resolve(token: u64, sha: &[u8; 32], key: &str) -> (bool, [u8; 32]) {
     (ok, output)
 }
 
+fn sign_online_generation_three(response: &Value) -> Result<Value> {
+    let raw = encode(response)?;
+    let seed = Sha256::digest(b"public selection-v3 fixture: online-3");
+    let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    let signature = signer.sign(
+        format!(
+            "open-shorebird.online-selection-signature.v3:{}",
+            digest(&raw)
+        )
+        .as_bytes(),
+    );
+    Ok(json!({
+        "payload": STANDARD.encode(raw),
+        "signatures": [{
+            "key_id": response["signer_key_id"],
+            "signature": STANDARD.encode(signature.as_ref()),
+        }],
+    }))
+}
+
+fn public_update_status() -> i32 {
+    let result = dart::shorebird_update_with_result(std::ptr::null());
+    let status = unsafe { (*result).status };
+    unsafe { dart::shorebird_free_update_result(result.cast_mut()) };
+    status
+}
+
+#[test]
+#[serial]
+fn manual_update_provisions_renewed_grant_for_cached_interpreter_bytes() -> Result<()> {
+    let (fixture, selected) = Fixture::new(false)?;
+    let path = fixture.install(&selected)?;
+    let encrypted = fs::read(&path)?;
+    let original = selected.online.payload;
+    let mut renewed = original.clone();
+    let epoch = number(&original["grant"]["descriptor"]["epoch"])? + 1;
+    renewed["grant"]["descriptor"]["epoch"] = json!(epoch.to_string());
+    renewed["grant_sha256"] = json!(selection_v3::stable_digest(&renewed["grant"])?);
+
+    let expected = renewed["grant_sha256"].clone();
+    let original_key = fixture.provider.cached.lock().unwrap().clone().unwrap();
+    let statement = doc("certificates/artifact-interpreter.json");
+    let artifact_key_id = selected.statement.unwrap().payload["artifact_key_id"].clone();
+    let server_key_id = artifact_key_id.clone();
+    let audience = Installed::new(&fixture.config)?.package.service.origin();
+    let authority = json!({
+        "trust": doc("trust/current-generation-3.json"),
+        "delegation": doc("certificates/generation-3.json"),
+    });
+    let online = Rc::new(Cell::new(true));
+    let renewal = Rc::new(Cell::new(false));
+    let challenge = Rc::new(RefCell::new(None::<Value>));
+    let redemptions = Rc::new(Cell::new(0));
+    fixture
+        .provider
+        .allow_provisioning
+        .store(true, Ordering::SeqCst);
+    config::with_config_mut(|config| {
+        config.as_mut().unwrap().network_hooks.download_to_path_fn =
+            Some(|_, _, _| anyhow::bail!("Cached artifact must not be downloaded again"));
+    });
+
+    let server = {
+        let (online, renewal, challenge, redemptions) = (
+            online.clone(),
+            renewal.clone(),
+            challenge.clone(),
+            redemptions.clone(),
+        );
+        move |operation, request: &Value| {
+            ensure!(online.get(), "Fixture is offline");
+            let response = match operation {
+                V3Control::Authority => authority.clone(),
+                V3Control::Check => {
+                    let mut payload = if renewal.get() {
+                        renewed.clone()
+                    } else {
+                        original.clone()
+                    };
+                    payload["request"] = request["request"].clone();
+                    json!({
+                        "version": 3,
+                        "trust": authority["trust"],
+                        "delegation": authority["delegation"],
+                        "statement": statement,
+                        "selection": sign_online_generation_three(&payload)?,
+                    })
+                }
+                V3Control::Challenge => {
+                    assert_eq!(request["action"], "interpreter-key");
+                    assert_eq!(request["generation"], renewed["grant"]["generation"]);
+                    assert_eq!(request["epoch"], renewed["grant"]["descriptor"]["epoch"]);
+                    assert_eq!(request["grant_sha256"], renewed["grant_sha256"]);
+                    assert_eq!(request["requested_key_id"], server_key_id);
+                    let mut issued = request.clone();
+                    issued.as_object_mut().unwrap().remove("version");
+                    issued["audience"] = json!(audience);
+                    issued["binding_revision"] = json!("7");
+                    issued["nonce"] = json!(STANDARD.encode([0x93; 32]));
+                    issued["expires_at"] = json!((NOW + 60).to_string());
+                    assert!(challenge.replace(Some(issued.clone())).is_none());
+                    json!({"version": 3, "challenge": issued})
+                }
+                V3Control::RedeemKey => {
+                    assert_eq!(challenge.borrow().as_ref(), Some(&request["challenge"]));
+                    redemptions.set(redemptions.get() + 1);
+                    let issued = &request["challenge"];
+                    json!({
+                        "version": 3,
+                        "installation_key_id": issued["installation_key_id"],
+                        "generation": issued["generation"],
+                        "epoch": issued["epoch"],
+                        "grant_sha256": issued["grant_sha256"],
+                        "requested_key_id": issued["requested_key_id"],
+                        "statement_sha256": renewed["grant"]["statement_sha256"],
+                        "key": STANDARD.encode(original_key.1),
+                    })
+                }
+                V3Control::RedeemEnrollment => anyhow::bail!("Unexpected enrollment"),
+            };
+            Ok(serde_json::to_vec(&response)?)
+        }
+    };
+    let check = || dart::shorebird_check_for_downloadable_update(std::ptr::null());
+    v3_testing::with_control(server, || -> Result<()> {
+        assert!(!check());
+        renewal.set(true);
+        assert!(check());
+        assert!(check());
+        assert_eq!(
+            current(&fixture.config)?.0.unwrap().online.payload["grant_sha256"],
+            expected
+        );
+        assert!(challenge.borrow().is_none());
+        assert_eq!(
+            *fixture.provider.cached.lock().unwrap(),
+            Some(original_key.clone())
+        );
+
+        fixture
+            .provider
+            .point_unavailable
+            .store(true, Ordering::SeqCst);
+        let reads = fixture.provider.key_reads.load(Ordering::SeqCst);
+        assert!(!check());
+        assert_eq!(public_update_status(), dart::SHOREBIRD_UPDATE_ERROR);
+        assert_eq!(fixture.provider.key_reads.load(Ordering::SeqCst), reads);
+        assert!(challenge.borrow().is_none());
+        fixture
+            .provider
+            .point_unavailable
+            .store(false, Ordering::SeqCst);
+
+        online.set(false);
+        let operations = fixture.provider.operations.load(Ordering::SeqCst);
+        assert!(!check());
+        assert_eq!(public_update_status(), dart::SHOREBIRD_UPDATE_ERROR);
+        assert_eq!(
+            fixture.provider.operations.load(Ordering::SeqCst),
+            operations
+        );
+        online.set(true);
+
+        assert_eq!(public_update_status(), dart::SHOREBIRD_UPDATE_INSTALLED);
+        assert_eq!(redemptions.get(), 1);
+        assert_ne!(
+            *fixture.provider.cached.lock().unwrap(),
+            Some(original_key.clone())
+        );
+        assert_eq!(fs::read(&path)?, encrypted);
+        assert!(!check());
+        assert_eq!(public_update_status(), dart::SHOREBIRD_NO_UPDATE);
+        assert_eq!(redemptions.get(), 1);
+
+        renewal.set(false);
+        let operations = fixture.provider.operations.load(Ordering::SeqCst);
+        assert!(!check());
+        assert_eq!(
+            fixture.provider.operations.load(Ordering::SeqCst),
+            operations
+        );
+
+        online.set(false);
+        fixture.cold_restart()?;
+        let prepared = native_boot::prepare()?;
+        assert!(prepared.patch.is_some());
+        let context: Value =
+            serde_json::from_str(&native_boot::selection_context_json(prepared.id)?.unwrap())?;
+        assert_eq!(context["grant_sha256"], expected);
+        assert!(native_boot::begin(prepared.id)?);
+        let hash: [u8; 32] = Sha256::digest(&encrypted).into();
+        let key_id = artifact_key_id.as_str().unwrap();
+        assert_eq!(resolve(prepared.id, &hash, key_id), (true, original_key.1));
+        let mut identity = vec![b'S'];
+        identity.extend(prepared.id.to_be_bytes());
+        identity.extend(hash);
+        assert!(native_boot::commit_patch_source(&identity)?);
+        assert_eq!(redemptions.get(), 1);
+        assert_eq!(fixture.provider.key_creates.load(Ordering::SeqCst), 0);
+        Ok(())
+    })
+}
+
 #[test]
 #[serial]
 fn native_v3_persists_ciphertext_and_shares_a_verified_cold_image() -> Result<()> {
@@ -604,23 +858,7 @@ fn lower_patch_and_signed_base_keep_the_running_source_pinned() -> Result<()> {
     let request = package.request(storage, scope, CLIENT, "stable", || NOW)?;
     let mut response = selection_v3::Signed::open("online-selection", &prior_response)?.payload;
     response["request"] = request.clone();
-    let raw = encode(&response)?;
-    let seed = Sha256::digest(b"public selection-v3 fixture: online-3");
-    let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-    let signature = signer.sign(
-        format!(
-            "open-shorebird.online-selection-signature.v3:{}",
-            digest(&raw)
-        )
-        .as_bytes(),
-    );
-    let signed_base = json!({
-        "payload": STANDARD.encode(raw),
-        "signatures": [{
-            "key_id": response["signer_key_id"],
-            "signature": STANDARD.encode(signature.as_ref()),
-        }],
-    });
+    let signed_base = sign_online_generation_three(&response)?;
     assert_eq!(
         package.accept(
             storage,

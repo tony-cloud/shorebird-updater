@@ -1712,6 +1712,40 @@ pub(crate) fn v3_check(
     v3_control_body(service, V3Control::Check, request)
 }
 
+#[cfg(test)]
+pub(crate) mod v3_testing {
+    use super::V3Control;
+    use serde_json::Value;
+    use std::cell::RefCell;
+
+    type Control = dyn Fn(V3Control, &Value) -> anyhow::Result<Vec<u8>>;
+    thread_local! {
+        static CONTROL: RefCell<Option<Box<Control>>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn with_control<T>(
+        control: impl Fn(V3Control, &Value) -> anyhow::Result<Vec<u8>> + 'static,
+        test: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CONTROL.with_borrow_mut(|handler| *handler = None);
+            }
+        }
+        CONTROL.with_borrow_mut(|handler| {
+            assert!(handler.is_none());
+            *handler = Some(Box::new(control));
+        });
+        let _reset = Reset;
+        test()
+    }
+
+    pub(super) fn call(operation: V3Control, request: &Value) -> Option<anyhow::Result<Vec<u8>>> {
+        CONTROL.with_borrow(|handler| handler.as_ref().map(|call| call(operation, request)))
+    }
+}
+
 fn v3_control_body(
     service: &crate::selection_v3::service_tls::ServiceTrust,
     operation: V3Control,
@@ -1722,6 +1756,10 @@ fn v3_control_body(
     let bytes = serde_json::to_vec(request)?;
     device_body(request_type, &bytes)?;
     crate::admission::grant()?;
+    #[cfg(test)]
+    if let Some(response) = v3_testing::call(operation, request) {
+        return response;
+    }
     let uri = service.control_endpoint(path);
     let agent = bounded_agent_with_tls(
         TransportRule::HttpsOnly,
