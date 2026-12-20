@@ -5,6 +5,8 @@ mod journal;
 pub(crate) mod provisioning;
 pub(crate) mod runtime;
 pub(crate) mod service_tls;
+#[allow(dead_code)]
+pub(crate) mod spki_pins;
 mod wire;
 
 use crate::{integrity::IntegrityFailure, release_trust as trust};

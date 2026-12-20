@@ -1,0 +1,593 @@
+//! Operator-configured first-party SPKI pinning policy for selection protocol 3 (P5).
+//!
+//! SPKI pinning is strictly additive on top of normal X.509 chain and hostname
+//! validation and is scoped exclusively to the authenticated first-party
+//! `base_url` origin. Public dependency origins keep ordinary WebPKI CA trust.
+
+use super::{ensure, service_tls, Error, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use url::Url;
+use x509_parser::{certificate::X509Certificate, prelude::FromDer};
+use yaml_rust2::parser::{Event, Parser};
+
+pub(crate) const SPKI_PINS_KEY: &str = "update_service_spki_pins";
+const SPKI_PINS_PREFIX: &str = "update_service_spki_pins: ";
+const PIN_PREFIX: &str = "sha256/";
+const MIN_PINS: usize = 2;
+const MAX_PINS: usize = 8;
+const MAX_PINS_SCALAR_BYTES: usize = 512;
+const INVALID_PINS: Error = Error("invalid_update_service_spki_pins");
+pub(crate) const PIN_MISMATCH: Error = Error("update_service_spki_pin_mismatch");
+
+/// Authenticated first-party SPKI pin set bound to one canonical HTTPS origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SpkiPinPolicy {
+    origin: String,
+    pins: Vec<[u8; 32]>,
+}
+
+impl SpkiPinPolicy {
+    /// Parse and validate an optional `update_service_spki_pins` declaration
+    /// from the exact YAML prefix authenticated by the P3 build manifest.
+    pub(crate) fn admitted(text: &str, base: &str, development: bool) -> Result<Option<Self>> {
+        let Some(raw) = pins_scalar(text)? else {
+            return Ok(None);
+        };
+        ensure(
+            !development
+                && text
+                    .lines()
+                    .any(|line| line == "security_development_exceptions: false"),
+            INVALID_PINS,
+        )?;
+        let trust = service_tls::ServiceTrust::admitted(text, base, development)?;
+        let pins = parse_pins(raw)?;
+        Ok(Some(Self {
+            origin: trust.origin(),
+            pins,
+        }))
+    }
+
+    /// Construct a policy directly for a validated HTTPS origin and pin set
+    /// (requires at least current + backup pin).
+    #[cfg(test)]
+    pub(crate) fn from_pins(origin: &str, raw_pins: &str) -> Result<Self> {
+        let url = Url::parse(origin).map_err(|_| INVALID_PINS)?;
+        ensure(url.scheme() == "https" && url.host().is_some(), INVALID_PINS)?;
+        Ok(Self {
+            origin: url.origin().ascii_serialization(),
+            pins: parse_pins(raw_pins)?,
+        })
+    }
+
+    /// SPKI pins apply ONLY to the configured first-party update/key origin.
+    /// Public dependency services and external storage origins keep ordinary CA trust.
+    pub(crate) fn applies_to_url(&self, target: &str) -> bool {
+        Url::parse(target)
+            .ok()
+            .is_some_and(|u| u.scheme() == "https" && u.origin().ascii_serialization() == self.origin)
+    }
+
+    pub(crate) fn pins(&self) -> &[[u8; 32]] {
+        &self.pins
+    }
+
+    /// Verify that at least one certificate in an ALREADY chain-and-hostname-verified
+    /// TLS certificate chain matches one of the configured SPKI SHA-256 pins.
+    pub(crate) fn verify_verified_chain(
+        &self,
+        end_entity_der: &[u8],
+        intermediates_der: &[&[u8]],
+    ) -> Result<()> {
+        let end_digest = spki_sha256(end_entity_der)?;
+        if self.pins.iter().any(|pin| pin == &end_digest) {
+            return Ok(());
+        }
+        for cert_der in intermediates_der {
+            let digest = spki_sha256(cert_der)?;
+            if self.pins.iter().any(|pin| pin == &digest) {
+                return Ok(());
+            }
+        }
+        Err(PIN_MISMATCH)
+    }
+}
+
+/// Compute SHA-256 of the DER-encoded SubjectPublicKeyInfo of an X.509 certificate.
+pub(crate) fn spki_sha256(cert_der: &[u8]) -> Result<[u8; 32]> {
+    let (rest, cert) = X509Certificate::from_der(cert_der).map_err(|_| INVALID_PINS)?;
+    ensure(rest.is_empty(), INVALID_PINS)?;
+    let spki_der = cert.public_key().raw;
+    ensure(!spki_der.is_empty(), INVALID_PINS)?;
+    let digest = Sha256::digest(spki_der);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+/// Format an SPKI SHA-256 digest in canonical `sha256/<base64>` notation.
+#[cfg(test)]
+pub(crate) fn format_pin(digest: &[u8; 32]) -> String {
+    format!("{PIN_PREFIX}{}", STANDARD.encode(digest))
+}
+
+fn parse_pins(raw: &str) -> Result<Vec<[u8; 32]>> {
+    ensure(
+        !raw.is_empty() && raw.len() <= MAX_PINS_SCALAR_BYTES && raw.is_ascii(),
+        INVALID_PINS,
+    )?;
+    let mut pins = Vec::new();
+    let mut seen = HashSet::new();
+    for part in raw.split(',') {
+        let b64 = part.strip_prefix(PIN_PREFIX).ok_or(INVALID_PINS)?;
+        ensure(b64.len() == 44, INVALID_PINS)?;
+        let decoded = STANDARD.decode(b64).map_err(|_| INVALID_PINS)?;
+        ensure(
+            decoded.len() == 32 && STANDARD.encode(&decoded) == b64,
+            INVALID_PINS,
+        )?;
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&decoded);
+        ensure(seen.insert(digest), INVALID_PINS)?;
+        pins.push(digest);
+    }
+    ensure(
+        (MIN_PINS..=MAX_PINS).contains(&pins.len()),
+        INVALID_PINS,
+    )?;
+    Ok(pins)
+}
+
+#[derive(Clone, Copy)]
+enum Frame {
+    Sequence,
+    Mapping { key: bool },
+}
+
+fn next_is_key(frames: &mut [Frame]) -> bool {
+    match frames.last_mut() {
+        Some(Frame::Mapping { key }) => {
+            let prev = *key;
+            *key = !prev;
+            prev
+        }
+        _ => false,
+    }
+}
+
+fn pins_scalar(text: &str) -> Result<Option<&str>> {
+    let mut raw_lines = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(SPKI_PINS_PREFIX));
+    let raw = raw_lines.next();
+    ensure(raw_lines.next().is_none(), INVALID_PINS)?;
+    let mut parser = Parser::new_from_str(text);
+    let mut frames = Vec::new();
+    let mut anchors = HashSet::new();
+    let mut key_seen = false;
+    let mut value_seen = false;
+    let mut documents = 0;
+    let mut alias_or_tag = false;
+    loop {
+        let (event, marker) = parser.next_token().map_err(|_| Error::Malformed)?;
+        if key_seen && !value_seen {
+            let Event::Scalar(value, _, 0, None) = &event else {
+                return Err(INVALID_PINS);
+            };
+            ensure(Some(value.as_str()) == raw, INVALID_PINS)?;
+            value_seen = true;
+        }
+        let mapping_start = matches!(&event, Event::MappingStart(..));
+        match event {
+            Event::StreamEnd => break,
+            Event::DocumentStart => documents += 1,
+            Event::MappingStart(anchor, tag) | Event::SequenceStart(anchor, tag) => {
+                next_is_key(&mut frames);
+                alias_or_tag |= anchor != 0 || tag.is_some();
+                frames.push(if mapping_start {
+                    Frame::Mapping { key: true }
+                } else {
+                    Frame::Sequence
+                });
+                ensure(frames.len() <= 16, Error::Malformed)?;
+            }
+            Event::MappingEnd | Event::SequenceEnd => {
+                frames.pop();
+            }
+            Event::Scalar(value, _, anchor, tag) => {
+                let is_key = next_is_key(&mut frames);
+                alias_or_tag |= anchor != 0 || tag.is_some();
+                if value.eq_ignore_ascii_case(SPKI_PINS_KEY) {
+                    if anchor != 0 {
+                        anchors.insert(anchor);
+                    }
+                    if is_key {
+                        ensure(
+                            !key_seen
+                                && frames.len() == 1
+                                && value == SPKI_PINS_KEY
+                                && marker.col() == 0
+                                && marker
+                                    .line()
+                                    .checked_sub(1)
+                                    .and_then(|n| text.lines().nth(n))
+                                    .and_then(|line| line.strip_prefix(SPKI_PINS_PREFIX))
+                                    .is_some(),
+                            INVALID_PINS,
+                        )?;
+                        key_seen = true;
+                    }
+                }
+            }
+            Event::Alias(anchor) => {
+                let is_key = next_is_key(&mut frames);
+                alias_or_tag = true;
+                ensure(!is_key || !anchors.contains(&anchor), INVALID_PINS)?;
+            }
+            _ => (),
+        }
+    }
+    if key_seen || raw.is_some() {
+        ensure(value_seen && documents == 1 && !alias_or_tag, INVALID_PINS)?;
+    }
+    Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::{
+        client::{
+            danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+            WebPkiServerVerifier,
+        },
+        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+        time_provider::TimeProvider,
+        CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError,
+        RootCertStore, ServerConfig, ServerConnection, SignatureScheme,
+    };
+    use std::{fs, io::Cursor, path::Path, sync::Arc, time::Duration};
+
+    // Valid point inside the testdata/first-party-tls certificate validity windows.
+    const TEST_NOW: u64 = 1_796_256_000; // 2026-12-03T00:00:00Z
+
+    #[derive(Debug)]
+    struct FrozenClock(u64);
+    impl TimeProvider for FrozenClock {
+        fn current_time(&self) -> Option<UnixTime> {
+            Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
+        }
+    }
+
+    #[derive(Debug)]
+    struct PinnedServerCertVerifier {
+        inner: Arc<WebPkiServerVerifier>,
+        policy: SpkiPinPolicy,
+    }
+
+    impl ServerCertVerifier for PinnedServerCertVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            server_name: &ServerName<'_>,
+            ocsp_response: &[u8],
+            now: UnixTime,
+        ) -> std::result::Result<ServerCertVerified, TlsError> {
+            // 1. Standard WebPKI chain AND hostname verification ALWAYS runs first.
+            let verified = self.inner.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            )?;
+            // 2. Enforce SPKI pin set against the verified chain.
+            let inter_slices: Vec<&[u8]> = intermediates.iter().map(|c| c.as_ref()).collect();
+            self.policy
+                .verify_verified_chain(end_entity.as_ref(), &inter_slices)
+                .map_err(|err| {
+                    TlsError::InvalidCertificate(CertificateError::Other(
+                        rustls::OtherError(Arc::new(err)),
+                    ))
+                })?;
+            Ok(verified)
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+            self.inner.verify_tls12_signature(message, cert, dss)
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+            self.inner.verify_tls13_signature(message, cert, dss)
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.inner.supported_verify_schemes()
+        }
+    }
+
+    fn cert_bytes(name: &str) -> Vec<u8> {
+        fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata/first-party-tls/certificates")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    fn handshake(
+        ca_der: &[u8],
+        leaf_pem: &[u8],
+        key_pem: &[u8],
+        server_name: &str,
+        policy: Option<SpkiPinPolicy>,
+    ) -> std::result::Result<(), TlsError> {
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = match policy {
+            Some(pin_policy) => {
+                let webpki = WebPkiServerVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider.clone(),
+                )
+                .build()
+                .unwrap();
+                let verifier = Arc::new(PinnedServerCertVerifier {
+                    inner: webpki,
+                    policy: pin_policy,
+                });
+                ClientConfig::builder_with_details(provider.clone(), Arc::new(FrozenClock(TEST_NOW)))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .dangerous()
+                    .with_custom_certificate_verifier(verifier)
+                    .with_no_client_auth()
+            }
+            None => {
+                ClientConfig::builder_with_details(provider.clone(), Arc::new(FrozenClock(TEST_NOW)))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth()
+            }
+        };
+        let server_cfg = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                CertificateDer::pem_slice_iter(leaf_pem)
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap(),
+                PrivateKeyDer::from_pem_slice(key_pem).unwrap(),
+            )
+            .unwrap();
+        let mut client = ClientConnection::new(
+            Arc::new(client_cfg),
+            ServerName::try_from(server_name.to_owned()).unwrap(),
+        )
+        .unwrap();
+        let mut server = ServerConnection::new(Arc::new(server_cfg)).unwrap();
+        for _ in 0..16 {
+            let mut to_server = Vec::new();
+            client.write_tls(&mut to_server).unwrap();
+            if !to_server.is_empty() {
+                server.read_tls(&mut Cursor::new(to_server)).unwrap();
+                server.process_new_packets()?;
+            }
+            let mut to_client = Vec::new();
+            server.write_tls(&mut to_client).unwrap();
+            if !to_client.is_empty() {
+                client.read_tls(&mut Cursor::new(to_client)).unwrap();
+                client.process_new_packets()?;
+            }
+            if !(server.is_handshaking() || client.is_handshaking()) {
+                return Ok(());
+            }
+        }
+        panic!("TLS handshake did not complete");
+    }
+
+    #[test]
+    fn spki_pin_policy_requires_current_and_backup_pins_and_hardened_yaml() {
+        let pin1 = format_pin(&spki_sha256(&cert_bytes("dns-leaf.der")).unwrap());
+        let pin2 = format_pin(&spki_sha256(&cert_bytes("dns-ip-leaf.der")).unwrap());
+        let base = "https://p4-update.example.test";
+
+        // Absent is valid (ordinary CA trust).
+        let no_pins = format!("base_url: {base}\nsecurity_development_exceptions: false\n");
+        assert_eq!(SpkiPinPolicy::admitted(&no_pins, base, false).unwrap(), None);
+
+        // Two distinct pins (current + backup) admitted.
+        let valid_yaml = format!(
+            "base_url: {base}\nsecurity_development_exceptions: false\n{SPKI_PINS_PREFIX}{pin1},{pin2}\n"
+        );
+        let policy = SpkiPinPolicy::admitted(&valid_yaml, base, false)
+            .unwrap()
+            .expect("expected admitted SPKI pin policy");
+        assert_eq!(policy.pins().len(), 2);
+        assert!(policy.applies_to_url("https://p4-update.example.test/api/v1/patches/check"));
+        assert!(!policy.applies_to_url("https://storage.googleapis.com/flutter/artifact.zip"));
+        assert!(!policy.applies_to_url("http://p4-update.example.test/api/v1/patches/check"));
+
+        // Single pin refused (must have backup pin).
+        let single_yaml = format!(
+            "base_url: {base}\nsecurity_development_exceptions: false\n{SPKI_PINS_PREFIX}{pin1}\n"
+        );
+        assert_eq!(
+            SpkiPinPolicy::admitted(&single_yaml, base, false),
+            Err(INVALID_PINS)
+        );
+
+        // Duplicate pins refused.
+        let dup_yaml = format!(
+            "base_url: {base}\nsecurity_development_exceptions: false\n{SPKI_PINS_PREFIX}{pin1},{pin1}\n"
+        );
+        assert_eq!(
+            SpkiPinPolicy::admitted(&dup_yaml, base, false),
+            Err(INVALID_PINS)
+        );
+
+        // Development exceptions refused.
+        assert_eq!(
+            SpkiPinPolicy::admitted(&valid_yaml, base, true),
+            Err(INVALID_PINS)
+        );
+
+        // Malformed prefix refused.
+        let bad_prefix = format!(
+            "base_url: {base}\nsecurity_development_exceptions: false\n{SPKI_PINS_PREFIX}sha1/AAAA,{pin2}\n"
+        );
+        assert_eq!(
+            SpkiPinPolicy::admitted(&bad_prefix, base, false),
+            Err(INVALID_PINS)
+        );
+    }
+
+    #[test]
+    fn spki_pinning_enforces_chain_hostname_overlap_retirement_and_recovery() {
+        let update_ca = cert_bytes("update-ca.der");
+        let dns_leaf_pem = cert_bytes("dns-leaf.pem");
+        let dns_leaf_key = cert_bytes("dns-leaf-key.pem");
+        let ip_leaf_pem = cert_bytes("ip-leaf.pem");
+        let ip_leaf_key = cert_bytes("ip-leaf-key.pem");
+        let foreign_leaf_pem = cert_bytes("foreign-leaf.pem");
+        let foreign_leaf_key = cert_bytes("foreign-leaf-key.pem");
+        let wrong_ca_leaf_pem = cert_bytes("wrong-ca-leaf.pem");
+        let wrong_ca_leaf_key = cert_bytes("wrong-ca-leaf-key.pem");
+
+        let pin_current = format_pin(&spki_sha256(&cert_bytes("dns-leaf.der")).unwrap());
+        let pin_backup = format_pin(&spki_sha256(&cert_bytes("ip-leaf.der")).unwrap());
+        let pin_next = format_pin(&spki_sha256(&cert_bytes("foreign-leaf.der")).unwrap());
+        let pin_wrong_ca = format_pin(&spki_sha256(&cert_bytes("wrong-ca-leaf.der")).unwrap());
+
+        // 1. Normal chain and hostname verification MUST run first:
+        // even if the server's exact SPKI is pinned, wrong CA or wrong hostname fails!
+        let wrong_ca_policy = SpkiPinPolicy::from_pins(
+            "https://p4-update.example.test",
+            &format!("{pin_wrong_ca},{pin_backup}"),
+        )
+        .unwrap();
+        assert!(handshake(
+            &update_ca,
+            &wrong_ca_leaf_pem,
+            &wrong_ca_leaf_key,
+            "p4-update.example.test",
+            Some(wrong_ca_policy),
+        )
+        .is_err());
+
+        let wrong_host_policy = SpkiPinPolicy::from_pins(
+            "https://p4-update.example.test",
+            &format!("{pin_next},{pin_backup}"),
+        )
+        .unwrap();
+        assert!(handshake(
+            &update_ca,
+            &foreign_leaf_pem,
+            &foreign_leaf_key,
+            "p4-update.example.test",
+            Some(wrong_host_policy),
+        )
+        .is_err());
+
+        // 2. Active current + backup policy accepts current key.
+        let active_policy = SpkiPinPolicy::from_pins(
+            "https://p4-update.example.test",
+            &format!("{pin_current},{pin_backup}"),
+        )
+        .unwrap();
+        handshake(
+            &update_ca,
+            &dns_leaf_pem,
+            &dns_leaf_key,
+            "p4-update.example.test",
+            Some(active_policy.clone()),
+        )
+        .expect("current pinned key must succeed");
+
+        // 3. Overlap window: server rotates to backup key while both pins are active.
+        handshake(
+            &update_ca,
+            &ip_leaf_pem,
+            &ip_leaf_key,
+            "127.0.0.1",
+            Some(active_policy.clone()),
+        )
+        .expect("backup pinned key must succeed during overlap");
+
+        // 4. Failure on unpinned key (valid CA + matching hostname, but unpinned SPKI).
+        let mismatch_err = handshake(
+            &update_ca,
+            &foreign_leaf_pem,
+            &foreign_leaf_key,
+            "p4-foreign.example.test",
+            Some(active_policy.clone()),
+        )
+        .expect_err("valid CA cert with unpinned SPKI must be rejected");
+        assert!(
+            mismatch_err.to_string().contains("update_service_spki_pin_mismatch"),
+            "unexpected error: {mismatch_err}"
+        );
+
+        // 5. Recovery: switching server back to pinned key succeeds immediately.
+        handshake(
+            &update_ca,
+            &dns_leaf_pem,
+            &dns_leaf_key,
+            "p4-update.example.test",
+            Some(active_policy),
+        )
+        .expect("switching back to pinned key must recover");
+
+        // 6. Retirement: old current pin removed, backup promoted + new backup added.
+        let retired_policy = SpkiPinPolicy::from_pins(
+            "https://p4-update.example.test",
+            &format!("{pin_backup},{pin_next}"),
+        )
+        .unwrap();
+        assert!(
+            handshake(
+                &update_ca,
+                &dns_leaf_pem,
+                &dns_leaf_key,
+                "p4-update.example.test",
+                Some(retired_policy.clone()),
+            )
+            .is_err(),
+            "retired pin must be rejected even with valid CA and hostname"
+        );
+        handshake(
+            &update_ca,
+            &ip_leaf_pem,
+            &ip_leaf_key,
+            "127.0.0.1",
+            Some(retired_policy),
+        )
+        .expect("promoted backup pin must remain accepted after retirement");
+
+        // 7. Public/external origins keep ordinary CA trust (no first-party SPKI pins).
+        handshake(
+            &update_ca,
+            &foreign_leaf_pem,
+            &foreign_leaf_key,
+            "p4-foreign.example.test",
+            None,
+        )
+        .expect("ordinary CA trust must accept valid non-first-party server");
+    }
+}
