@@ -497,6 +497,9 @@ impl Journal {
         if let Some(reached) = BEFORE_LOCK.with(|hook| hook.borrow_mut().take()) {
             reached.send(()).expect("Authority lock test receiver");
         }
+        #[cfg(target_os = "android")]
+        lock_android(&lock)?;
+        #[cfg(not(target_os = "android"))]
         lock.lock()?;
         Ok(lock)
     }
@@ -576,6 +579,24 @@ impl Write for LimitedWriter {
     }
 }
 
+// Android's std File::lock returns Unsupported. The kernel releases flock
+// when the last descriptor for this open file description closes.
+#[cfg(any(target_os = "android", all(test, unix)))]
+fn lock_android(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    loop {
+        // SAFETY: The borrowed file keeps the descriptor valid for the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 fn open_private(path: &Path, unique: bool) -> Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
@@ -635,6 +656,29 @@ pub(super) fn replace(src: &Path, dst: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn android_lock_excludes_other_open_files_until_drop() {
+        use std::os::fd::AsRawFd;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("journal.lock");
+        let owner = open_private(&path, false).unwrap();
+        let contender = open_private(&path, false).unwrap();
+        let try_lock = || {
+            // SAFETY: The contender remains open throughout both calls.
+            unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }
+        };
+        lock_android(&owner).unwrap();
+        assert_eq!(try_lock(), -1);
+        assert_eq!(
+            std::io::Error::last_os_error().kind(),
+            ErrorKind::WouldBlock
+        );
+        drop(owner);
+        assert_eq!(try_lock(), 0);
+    }
 
     fn fixture(name: &str) -> Value {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
