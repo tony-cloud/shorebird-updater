@@ -99,7 +99,7 @@ fn verifies_authority_artifact_and_selection_corpus() {
             ));
         }
     }
-    assert_eq!(count, 125);
+    assert_eq!(count, 139);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 

@@ -54,7 +54,7 @@ impl Selection {
     #[cfg(any(shorebird_engine_static, test))]
     pub(crate) fn matches_artifact(&self, digest: &[u8; 32], key: &str) -> bool {
         self.statement.as_ref().is_some_and(|s| {
-            s.payload["runtime_profile"] != "native-aot"
+            !self.native()
                 && s.payload["artifact"]["sha256"] == hex::encode(digest)
                 && s.payload["artifact_key_id"] == key
         })
@@ -71,7 +71,14 @@ impl Selection {
     pub(crate) fn native(&self) -> bool {
         self.statement
             .as_ref()
-            .is_some_and(|s| s.payload["runtime_profile"] == "native-aot")
+            .and_then(|s| s.payload["runtime_profile"].as_str())
+            .is_some_and(super::uses_native_transport)
+    }
+
+    pub(super) fn linked(&self) -> bool {
+        self.statement
+            .as_ref()
+            .is_some_and(|s| s.payload["runtime_profile"] == super::IOS_AOT_LINK)
     }
 
     fn installed_bytes(&self) -> Result<&Value> {
@@ -157,6 +164,7 @@ pub(crate) fn recover_target(config: &UpdateConfig, state: &mut UpdaterState) ->
         if current.status(time.fresh()?)? == "patch"
             && provisioning::key_revision(&current, binding).is_ok()
             && crate::installation_provider::registered()
+            && !installed.package.link_key_missing(&current)
             && content_ready(&current, state, number)?
             && current.status(time.fresh()?)? == "patch"
         {
@@ -218,8 +226,9 @@ pub(crate) fn check(config: &UpdateConfig) -> Result<bool> {
     if !content_ready(&selected, &state, number)? {
         return Ok(true);
     }
-    // Cached interpreter bytes still need a provisioned key for the current grant.
-    Ok(!selected.native() && !provisioning::has_cached_interpreter_key(&installed, &selected)?)
+    // Cached iOS content can outlive its grant-scoped Keychain item.
+    Ok((!selected.native() || selected.linked())
+        && !provisioning::has_cached_grant_key(&installed, &selected)?)
 }
 
 pub(crate) fn update(config: &UpdateConfig) -> Result<UpdateStatus> {
@@ -267,12 +276,12 @@ pub(crate) fn update(config: &UpdateConfig) -> Result<UpdateStatus> {
         )
     })?;
     if content_ready(&selected, &state, number)? {
-        // A new grant for the same interpreter artifact needs its own key.
+        // Restore a missing grant key without downloading the same content again.
         let key =
             provisioning::grant_key(&installed, &selected, selected.native(), true, || Ok(None))?;
         return Ok(
             if previous != Some(number)
-                || (!selected.native() && key.provisioned)
+                || ((!selected.native() || selected.linked()) && key.provisioned)
                 || prior.is_none_or(|p| !provisioning::matches_selection(&p, &selected, false))
             {
                 UpdateStatus::UpdateInstalled
@@ -493,10 +502,23 @@ fn native_image(
     );
     let artifact_size = blob_size(&signed["artifact"])?;
     let limits = native_cache::inflate_limits(config.native_options.max_image_bytes)?;
-    native_cache::materialize_approved(config, artifact_size, selected.artifact_hash()?, |writer| {
-        let base = updater::patch_base(config)?;
-        updater::inflate_reader_to_writer(bytes, size as u64, base, writer, limits)
-    })
+    let image = native_cache::materialize_approved(
+        config,
+        artifact_size,
+        selected.artifact_hash()?,
+        |writer| {
+            let base = updater::patch_base(config)?;
+            updater::inflate_reader_to_writer(bytes, size as u64, base, writer, limits)
+        },
+    )?;
+    if selected.linked() {
+        let NativeImage::Memory(memory) = &image else {
+            anyhow::bail!("Linked iOS patches require verified memory");
+        };
+        crate::vmcode::verify_memory(memory.bytes(), &mut *updater::patch_base(config)?)
+            .context(UpdateError::CorruptPatch)?;
+    }
+    Ok(image)
 }
 
 fn reconstruct_interpreter(selected: &Selection, transport: &Path, output: &Path) -> Result<()> {
@@ -701,7 +723,8 @@ pub(crate) fn status_json(
 
     let state = updater::load_state_unselected(config)?;
     let current = running.map_or_else(|| base(0), |grant| grant.stat(running_patch));
-    let snapshot = Installed::new(config)?.with_current(|accepted, time, binding, generation| {
+    let installed = Installed::new(config)?;
+    let snapshot = installed.with_current(|accepted, time, binding, generation| {
         let Some(grant) = accepted else {
             return Ok((base(generation), base(generation), "no_authorization"));
         };
@@ -717,6 +740,7 @@ pub(crate) fn status_json(
                     "quarantined"
                 } else if !crate::installation_provider::registered()
                     || provisioning::key_revision(&grant, binding).is_err()
+                    || installed.package.link_key_missing(&grant)
                 {
                     "key_unavailable"
                 } else if content_ready(&grant, &state, number).unwrap_or(false) {

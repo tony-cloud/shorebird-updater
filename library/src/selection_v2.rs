@@ -82,12 +82,18 @@ pub struct ReleaseScope {
 }
 impl ReleaseScope {
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        Self::from_json_for_protocol(bytes, 2)
+    }
+    pub(crate) fn from_json_for_protocol(bytes: &[u8], protocol: u8) -> Result<Self> {
         ensure!(bytes.len() <= MAX_JSON, "Release scope too large");
         let scope: Self = serde_json::from_slice(bytes)?;
-        scope.validate()?;
+        scope.validate_for_protocol(protocol)?;
         Ok(scope)
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_for_protocol(2)
+    }
+    pub(crate) fn validate_for_protocol(&self, protocol: u8) -> Result<()> {
         uuid(&self.app_id, false)?;
         text(&self.release_version, 256)?;
         ensure!(
@@ -106,7 +112,11 @@ impl ReleaseScope {
                 "interpreter-structural",
                 "interpreter-full"
             ]
-            .contains(&self.runtime_profile.as_str()),
+            .contains(&self.runtime_profile.as_str())
+                || (protocol == 3
+                    && self.runtime_profile == crate::selection_v3::IOS_AOT_LINK
+                    && self.platform == "ios"
+                    && self.arch == "aarch64"),
             "Invalid runtime profile"
         );
         if self.runtime_profile == "interpreter-full" {
@@ -156,7 +166,10 @@ impl Scope {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        self.release().validate()?;
+        self.validate_for_protocol(2)
+    }
+    fn validate_for_protocol(&self, protocol: u8) -> Result<()> {
+        self.release().validate_for_protocol(protocol)?;
         hash(&self.client_id_hash)
     }
 }
@@ -197,8 +210,11 @@ pub struct Descriptor {
 }
 impl Descriptor {
     pub fn validate(&self) -> Result<()> {
+        self.validate_for_protocol(2)
+    }
+    pub(crate) fn validate_for_protocol(&self, protocol: u8) -> Result<()> {
         decimal(&self.epoch, 1, i64::MAX as u64)?;
-        self.scope.validate()?;
+        self.scope.validate_for_protocol(protocol)?;
         identifier(&self.channel)?;
         identifier(&self.variant_id)?;
         identifier(&self.license_type)?;
@@ -238,7 +254,7 @@ impl Descriptor {
                         .as_deref()
                         .context("Missing artifact hash")?,
                 )?;
-                if self.scope.runtime_profile == "native-aot" {
+                if crate::selection_v3::uses_native_transport(&self.scope.runtime_profile) {
                     ensure!(
                         self.target.encryption == "transport-aes-256-gcm"
                             && self.target.artifact_key_id.is_none(),

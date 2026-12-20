@@ -276,11 +276,11 @@ pub(super) struct GrantKey {
     pub provisioned: bool,
 }
 
-pub(super) fn has_cached_interpreter_key(
+pub(super) fn has_cached_grant_key(
     installed: &Installed<'_>,
     selected: &Selection,
 ) -> Result<bool> {
-    match grant_key(installed, selected, false, false, || Ok(None)) {
+    match grant_key(installed, selected, selected.native(), false, || Ok(None)) {
         Ok(_) => Ok(true),
         Err(err) if err.is::<CachedGrantKeyMissing>() => Ok(false),
         Err(err) => Err(err),
@@ -348,6 +348,9 @@ pub(super) fn grant_key(
     revalidate()?;
     let cached = provider.read(&handle)?;
     revalidate()?;
+    installed
+        .package
+        .observe_link_key(selected, cached.is_some());
     if let Some(secret) = cached {
         return Ok(GrantKey {
             secret,
@@ -404,6 +407,7 @@ pub(super) fn grant_key(
     revalidate()?;
     provider.write(&handle, &key)?;
     revalidate()?;
+    installed.package.observe_link_key(selected, true);
     Ok(GrantKey {
         secret: key,
         provisioned: true,
