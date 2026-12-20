@@ -190,6 +190,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new(native: bool) -> Result<(Self, Selection)> {
+        Self::with_initial_selection(native, false)
+    }
+
+    fn with_initial_selection(native: bool, base: bool) -> Result<(Self, Selection)> {
         crate::testing_reset_config();
         mock_instant::global::MockClock::set_system_time(Duration::from_secs(NOW));
         let tmp = tempfile::tempdir()?;
@@ -283,13 +287,34 @@ impl Fixture {
             &doc(&format!("certificates/generation-{generation}.json")),
             || NOW,
         )?;
+        let envelope = doc(&format!("certificates/selection-{stem}.json"));
+        let patch = selection_v3::Signed::open("online-selection", &envelope)?.payload;
+        let (statement, selection) = if base {
+            let mut payload = selection_v3::Signed::open(
+                "online-selection",
+                &doc("certificates/selection-base.json"),
+            )?
+            .payload;
+            payload["request"] = request.clone();
+            for field in ["target_id", "generation", "delegation_sha256"] {
+                payload["grant"][field] = patch["grant"][field].clone();
+            }
+            payload["grant"]["descriptor"]["scope"] = patch["grant"]["descriptor"]["scope"].clone();
+            payload["grant_sha256"] = json!(selection_v3::stable_digest(&payload["grant"])?);
+            (
+                Value::Null,
+                sign_online(&payload, &format!("online-{generation}"))?,
+            )
+        } else {
+            (doc(&format!("certificates/artifact-{stem}.json")), envelope)
+        };
         package.accept(
             &fixture.config.storage_dir,
             &scope,
             CLIENT,
             &request,
-            &doc(&format!("certificates/artifact-{stem}.json")),
-            &doc(&format!("certificates/selection-{stem}.json")),
+            &statement,
+            &selection,
             4096,
             || NOW,
         )?;
@@ -305,11 +330,13 @@ impl Fixture {
                 &initial,
                 &json!({
                     "binding_revision": "7",
-                    "installation_key_id": selected.online.payload["grant"]["installation_key_id"],
+                    "installation_key_id": patch["grant"]["installation_key_id"],
                 }),
             )),
         )?;
-        fixture.cache_key(&selected)?;
+        if !base {
+            fixture.cache_key(&selected)?;
+        }
         Ok((fixture, selected))
     }
 
@@ -437,9 +464,16 @@ fn resolve(token: u64, sha: &[u8; 32], key: &str) -> (bool, [u8; 32]) {
 }
 
 fn sign_online_generation_three(response: &Value) -> Result<Value> {
-    let raw = encode(response)?;
-    let seed = Sha256::digest(b"public selection-v3 fixture: online-3");
+    sign_online(response, "online-3")
+}
+
+fn sign_online(response: &Value, label: &str) -> Result<Value> {
+    use ring::signature::KeyPair;
+    let seed = Sha256::digest(format!("public selection-v3 fixture: {label}"));
     let signer = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    let mut response = response.clone();
+    response["signer_key_id"] = json!(crate::release_trust::key_id(signer.public_key().as_ref()));
+    let raw = encode(&response)?;
     let signature = signer.sign(
         format!(
             "open-shorebird.online-selection-signature.v3:{}",
@@ -461,6 +495,125 @@ fn public_update_status() -> i32 {
     let status = unsafe { (*result).status };
     unsafe { dart::shorebird_free_update_result(result.cast_mut()) };
     status
+}
+
+#[test]
+#[serial]
+fn refused_selection_preserves_signed_base_without_provider_access() -> Result<()> {
+    thread_local! {
+        static DOWNLOADS: Cell<usize> = const { Cell::new(0) };
+    }
+    for native in [true, false] {
+        let (fixture, base) = Fixture::with_initial_selection(native, true)?;
+        assert_eq!(base.status(NOW)?, "base");
+        assert!(fixture.provider.cached.lock().unwrap().is_none());
+        let (generation, selection, artifact) = if native {
+            // The epoch-two capture includes native delivery AAD bound to this grant.
+            (
+                1,
+                "greater-epoch-can-authorize-lower-content-number",
+                "authorized-lower-number",
+            )
+        } else {
+            (3, "selection-interpreter", "interpreter")
+        };
+        let mut patch = selection_v3::Signed::open(
+            "online-selection",
+            &doc(&format!("certificates/{selection}.json")),
+        )?
+        .payload;
+        if !native {
+            patch["grant"]["descriptor"]["epoch"] = json!("2");
+            patch["grant_sha256"] = json!(selection_v3::stable_digest(&patch["grant"])?);
+        }
+        let operations = fixture.provider.operations.load(Ordering::SeqCst);
+        for fault in ["wrong-signer", "downgrade", "authorized"] {
+            fixture.cold_restart()?;
+            DOWNLOADS.set(0);
+            config::with_config_mut(|config| {
+                config.as_mut().unwrap().network_hooks.download_to_path_fn = Some(|_, _, _| {
+                    DOWNLOADS.set(DOWNLOADS.get() + 1);
+                    anyhow::bail!("Stop the authorized update at the download boundary")
+                });
+            });
+            let provisioning = Rc::new(Cell::new(0));
+            let attempts = provisioning.clone();
+            let checks = Rc::new(Cell::new(0));
+            let observed = checks.clone();
+            let candidate = patch.clone();
+            let authority = json!({
+                "trust": doc(&format!("trust/current-generation-{generation}.json")),
+                "delegation": doc(&format!("certificates/generation-{generation}.json")),
+            });
+            let server = move |operation, request: &Value| {
+                let response = match operation {
+                    V3Control::Authority => authority.clone(),
+                    V3Control::Check => {
+                        observed.set(observed.get() + 1);
+                        if fault == "downgrade" {
+                            return Ok(br#"{"patch_available":false}"#.to_vec());
+                        }
+                        let mut payload = candidate.clone();
+                        payload["request"] = request["request"].clone();
+                        let label = if fault == "wrong-signer" {
+                            "unauthorized"
+                        } else if native {
+                            "online-1"
+                        } else {
+                            "online-3"
+                        };
+                        json!({
+                            "version": 3,
+                            "trust": authority["trust"],
+                            "delegation": authority["delegation"],
+                            "statement": doc(&format!("certificates/artifact-{artifact}.json")),
+                            "selection": sign_online(&payload, label)?,
+                        })
+                    }
+                    _ => {
+                        attempts.set(attempts.get() + 1);
+                        anyhow::bail!("Unexpected provisioning request")
+                    }
+                };
+                Ok(serde_json::to_vec(&response)?)
+            };
+            v3_testing::with_control(server, || {
+                if fault == "authorized" {
+                    assert!(dart::shorebird_check_for_downloadable_update(
+                        std::ptr::null()
+                    ));
+                }
+                assert_eq!(public_update_status(), dart::SHOREBIRD_UPDATE_ERROR);
+            });
+            assert_eq!(provisioning.get(), 0);
+            assert_eq!(checks.get(), if fault == "authorized" { 2 } else { 1 });
+            assert_eq!(DOWNLOADS.get(), usize::from(fault == "authorized"));
+            if fault == "authorized" {
+                assert_eq!(
+                    current(&fixture.config)?.0.unwrap().online.payload["grant"],
+                    patch["grant"]
+                );
+                continue;
+            }
+            assert!(updater::next_boot_patch()?.is_none());
+            assert_eq!(
+                current(&fixture.config)?.0.unwrap().online.digest,
+                base.online.digest
+            );
+            fixture.cold_restart()?;
+            assert!(native_boot::prepare()?.patch.is_none());
+            assert_eq!(
+                current(&fixture.config)?.0.unwrap().online.digest,
+                base.online.digest
+            );
+            // All five provider callbacks increment this counter on entry, even on failure.
+            assert_eq!(
+                fixture.provider.operations.load(Ordering::SeqCst),
+                operations
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
