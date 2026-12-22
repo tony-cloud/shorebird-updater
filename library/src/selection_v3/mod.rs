@@ -7,6 +7,8 @@ pub(crate) mod runtime;
 pub(crate) mod service_tls;
 #[allow(dead_code)]
 pub(crate) mod spki_pins;
+#[cfg(test)]
+mod fuzz_tests;
 mod wire;
 
 use crate::{integrity::IntegrityFailure, release_trust as trust};
