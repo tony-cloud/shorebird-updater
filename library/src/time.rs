@@ -20,9 +20,12 @@ mod tests {
     use mock_instant::global::MockClock;
 
     #[test]
+    #[serial_test::serial]
     fn returns_duration_since_unix_epoch() {
+        let previous = super::unix_timestamp();
         MockClock::set_system_time(Duration::from_secs(123));
         assert_eq!(super::unix_timestamp(), 123);
+        MockClock::set_system_time(Duration::from_secs(previous));
     }
 
     // Ideally, we'd be able to test the case where `duration_since` returns an error, but it

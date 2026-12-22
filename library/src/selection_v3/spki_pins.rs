@@ -4,7 +4,7 @@
 //! validation and is scoped exclusively to the authenticated first-party
 //! `base_url` origin. Public dependency origins keep ordinary WebPKI CA trust.
 
-use super::{ensure, service_tls, Error, Result};
+use super::{ensure, Error, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rustls::{
     client::{
@@ -42,7 +42,7 @@ impl SpkiPinPolicy {
     /// from the exact YAML prefix authenticated by the P3 build manifest.
     #[cfg(test)]
     pub(crate) fn admitted(text: &str, base: &str, development: bool) -> Result<Option<Self>> {
-        let trust = service_tls::ServiceTrust::admitted(text, base, development)?;
+        let trust = super::service_tls::ServiceTrust::admitted(text, base, development)?;
         Ok(trust.spki_pins().cloned())
     }
 
@@ -370,6 +370,7 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::selection_v3::service_tls;
     use rustls::{
         pki_types::{pem::PemObject, PrivateKeyDer},
         time_provider::TimeProvider,

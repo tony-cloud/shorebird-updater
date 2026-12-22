@@ -1139,7 +1139,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn download_to_path_no_internet() {
+        crate::testing_reset_config();
         let dir = tempfile::tempdir().unwrap();
         let result = super::download_to_path_default(
             "http://asdfasdfasdfasdfasdf.asdfasdf/patch/1",
@@ -1312,7 +1314,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn body_limit_applies_to_chunked_and_close_delimited_downloads() {
+        crate::testing_reset_config();
         for (response, body) in [
             (
                 &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"[..],
@@ -1345,7 +1349,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn invalid_artifact_lengths_and_framing_are_discarded() {
+        crate::testing_reset_config();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("patch");
         for response in [
@@ -1368,7 +1374,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn rejects_invalid_partial_responses_and_discards_the_prefix() {
+        crate::testing_reset_config();
         let mut server = mockito::Server::new();
         let url = format!("{}/artifact", server.url());
         let dir = tempfile::tempdir().unwrap();
@@ -1407,7 +1415,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn unsolicited_range_and_incompatible_local_prefix_fail() {
+        crate::testing_reset_config();
         let mut server = mockito::Server::new();
         let url = format!("{}/artifact", server.url());
         let dir = tempfile::tempdir().unwrap();
@@ -1433,7 +1443,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn ignored_range_restarts_from_zero() {
+        crate::testing_reset_config();
         let mut server = mockito::Server::new();
         let url = format!("{}/artifact", server.url());
         let dir = tempfile::tempdir().unwrap();
@@ -1454,7 +1466,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn transfer_deadline_covers_the_body_and_retains_the_prefix() {
+        crate::testing_reset_config();
         use std::time::Duration;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1557,7 +1571,9 @@ mod tests {
         }
 
         #[test]
+        #[serial_test::serial]
         fn hardened_download_refuses_http_before_any_request() {
+            crate::testing_reset_config();
             for policy in [
                 crate::security::tests::hardened(),
                 // P5: hardened-diversified is hardened for every transport rule.
@@ -1605,7 +1621,9 @@ mod tests {
         }
 
         #[test]
+        #[serial_test::serial]
         fn legacy_download_still_accepts_http() {
+            crate::testing_reset_config();
             let tmp = tempfile::tempdir().unwrap();
             let hooks = NetworkHooks {
                 download_to_path_fn: Some(accepting_hook),
@@ -1667,7 +1685,9 @@ mod tests {
         }
 
         #[test]
+        #[serial_test::serial]
         fn control_request_rejects_redirect_without_forwarding_post() {
+            crate::testing_reset_config();
             let mut origin = mockito::Server::new();
             let mut destination = mockito::Server::new();
             let landed = destination.mock("POST", "/end").expect(0).create();
@@ -1710,7 +1730,9 @@ mod tests {
         }
 
         #[test]
+        #[serial_test::serial]
         fn development_refuses_artifact_redirect_and_legacy_sends_only_the_new_url() {
+            crate::testing_reset_config();
             let mut server = mockito::Server::new();
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("patch");

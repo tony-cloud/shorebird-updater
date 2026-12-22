@@ -613,7 +613,9 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn real_go_ciphertext_streams_into_bounded_hash_sink_without_plaintext_file() {
+        crate::testing_reset_config();
         let directory = tempfile::tempdir().unwrap();
         let config = config(directory.path());
         let response = response();
@@ -729,7 +731,9 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn real_go_response_decrypts_and_reconstructs_native_binary() {
+        crate::testing_reset_config();
         let directory = tempfile::tempdir().unwrap();
         let config = config(directory.path());
         let response = response();
@@ -775,7 +779,9 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn rejects_wrong_key_ciphertext_and_context_without_releasing_plaintext() {
+        crate::testing_reset_config();
         let directory = tempfile::tempdir().unwrap();
         let mut config = config(directory.path());
         let request = request();
@@ -903,7 +909,9 @@ mod tests {
         crate::config::testing_reset_config();
     }
     #[test]
+    #[serial]
     fn rejects_oversized_ciphertext_before_allocation_or_key_lookup() {
+        crate::testing_reset_config();
         let directory = tempfile::tempdir().unwrap();
         let config = config(directory.path());
         let request = request();
