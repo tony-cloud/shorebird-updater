@@ -422,6 +422,7 @@ fn authenticate(policy: &security::CompiledPolicy, bytes: &[u8]) -> Result<Insta
     let options = security::admit(policy, &parsed)?;
     if !policy.is_hardened() || parsed.selection_protocol != Some(3) {
         crate::selection_v3::service_tls::reject_other_protocol_ca(text)?;
+        crate::selection_v3::spki_pins::reject_other_protocol_spki_pins(text)?;
     }
     let mut package = None;
     if let Some((manifest, source)) = manifest {

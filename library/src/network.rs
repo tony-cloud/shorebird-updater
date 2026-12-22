@@ -7,8 +7,14 @@ use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::string::ToString;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ureq::http::{header, HeaderMap, StatusCode};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, TcpConnector,
+    Transport, TransportAdapter,
+};
 
 use crate::config::{current_arch, current_platform, UpdateConfig};
 use crate::events::PatchEvent;
@@ -76,14 +82,96 @@ impl Default for NetworkHooks {
     }
 }
 
-fn bounded_agent(rule: TransportRule, deadline: Duration) -> ureq::Agent {
-    bounded_agent_with_tls(rule, deadline, None)
+#[derive(Debug)]
+struct PinnedRustlsConnector {
+    config: Arc<rustls::ClientConfig>,
 }
 
-fn bounded_agent_with_tls(
+struct PinnedRustlsTransport {
+    buffers: LazyBuffers,
+    stream: rustls::StreamOwned<rustls::ClientConnection, TransportAdapter>,
+}
+
+impl std::fmt::Debug for PinnedRustlsTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinnedRustlsTransport").finish_non_exhaustive()
+    }
+}
+
+impl Transport for PinnedRustlsTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        let output = &self.buffers.output()[..amount];
+        self.stream.write_all(output)?;
+        Ok(())
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        self.stream.get_mut().set_timeout(timeout);
+        let input = self.buffers.input_append_buf();
+        let amount = self.stream.read(input)?;
+        self.buffers.input_appended(amount);
+        Ok(amount > 0)
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.stream.get_mut().get_mut().is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        true
+    }
+}
+
+impl<In: Transport> Connector<In> for PinnedRustlsConnector {
+    type Out = Either<In, PinnedRustlsTransport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let Some(transport) = chained else {
+            return Err(ureq::Error::Tls("PinnedRustlsConnector missing TCP transport"));
+        };
+        if !details.needs_tls() || transport.is_tls() {
+            return Ok(Some(Either::A(transport)));
+        }
+        let host = details
+            .uri
+            .authority()
+            .ok_or(ureq::Error::Tls("Missing TLS authority"))?
+            .host();
+        let name: rustls_pki_types::ServerName<'_> = host
+            .try_into()
+            .map_err(|_| ureq::Error::Tls("Invalid TLS server name"))?;
+        let conn = rustls::ClientConnection::new(self.config.clone(), name.to_owned())
+            .map_err(|_| ureq::Error::Tls("Failed to initialize pinned Rustls connection"))?;
+        let stream = rustls::StreamOwned {
+            conn,
+            sock: TransportAdapter::new(transport.boxed()),
+        };
+        let buffers = LazyBuffers::new(
+            details.config.input_buffer_size(),
+            details.config.output_buffer_size(),
+        );
+        Ok(Some(Either::B(PinnedRustlsTransport { buffers, stream })))
+    }
+}
+
+fn bounded_agent(rule: TransportRule, deadline: Duration) -> ureq::Agent {
+    bounded_agent_with_service_tls(rule, deadline, None, None)
+}
+
+pub(crate) fn bounded_agent_with_service_tls(
     rule: TransportRule,
     deadline: Duration,
     tls: Option<ureq::tls::TlsConfig>,
+    pinned_client_config: Option<Arc<rustls::ClientConfig>>,
 ) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .https_only(rule == TransportRule::HttpsOnly)
@@ -96,6 +184,12 @@ fn bounded_agent_with_tls(
     } else {
         config.proxy(None)
     };
+    if let Some(client_config) = pinned_client_config {
+        let connector = TcpConnector::default().chain(PinnedRustlsConnector {
+            config: client_config,
+        });
+        return ureq::Agent::with_parts(config.build(), connector, DefaultResolver::default());
+    }
     let config = if let Some(tls) = tls {
         config.tls_config(tls)
     } else {
@@ -214,7 +308,12 @@ fn bounded_artifact_response(
                 } else {
                     None
                 };
-                bounded_agent_with_tls(TransportRule::HttpsOnly, remaining, tls)
+                let pinned = if artifact.service.applies_spki_pins(target.as_str()) {
+                    artifact.service.spki_pinned_client_config(private)?
+                } else {
+                    None
+                };
+                bounded_agent_with_service_tls(TransportRule::HttpsOnly, remaining, tls, pinned)
             }
             None => bounded_agent(rule, remaining),
         };
@@ -1761,10 +1860,11 @@ fn v3_control_body(
         return response;
     }
     let uri = service.control_endpoint(path);
-    let agent = bounded_agent_with_tls(
+    let agent = bounded_agent_with_service_tls(
         TransportRule::HttpsOnly,
         METADATA_TIMEOUT,
         service.private_tls()?,
+        service.spki_pinned_client_config(true)?,
     );
     let builder = agent
         .post(uri.as_str())

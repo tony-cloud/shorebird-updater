@@ -6,8 +6,17 @@
 
 use super::{ensure, service_tls, Error, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use rustls::{
+    client::{
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        WebPkiServerVerifier,
+    },
+    CertificateError, ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore,
+    SignatureScheme,
+};
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 use url::Url;
 use x509_parser::{certificate::X509Certificate, prelude::FromDer};
 use yaml_rust2::parser::{Event, Parser};
@@ -31,7 +40,19 @@ pub(crate) struct SpkiPinPolicy {
 impl SpkiPinPolicy {
     /// Parse and validate an optional `update_service_spki_pins` declaration
     /// from the exact YAML prefix authenticated by the P3 build manifest.
+    #[cfg(test)]
     pub(crate) fn admitted(text: &str, base: &str, development: bool) -> Result<Option<Self>> {
+        let trust = service_tls::ServiceTrust::admitted(text, base, development)?;
+        Ok(trust.spki_pins().cloned())
+    }
+
+    /// Parse and validate an optional `update_service_spki_pins` declaration
+    /// for an already-validated canonical HTTPS origin.
+    pub(crate) fn admitted_for_origin(
+        text: &str,
+        origin: &str,
+        development: bool,
+    ) -> Result<Option<Self>> {
         let Some(raw) = pins_scalar(text)? else {
             return Ok(None);
         };
@@ -42,12 +63,48 @@ impl SpkiPinPolicy {
                     .any(|line| line == "security_development_exceptions: false"),
             INVALID_PINS,
         )?;
-        let trust = service_tls::ServiceTrust::admitted(text, base, development)?;
         let pins = parse_pins(raw)?;
         Ok(Some(Self {
-            origin: trust.origin(),
+            origin: origin.to_owned(),
             pins,
         }))
+    }
+
+    /// Build a Rustls `ClientConfig` that enforces standard X.509 chain +
+    /// hostname validation FIRST (against `private_ca_der` if provided, or
+    /// WebPKI roots otherwise) and then requires at least one certificate in
+    /// the verified chain to match a configured SPKI SHA-256 pin.
+    pub(crate) fn build_pinned_client_config(
+        &self,
+        private_ca_der: Option<&[u8]>,
+    ) -> Result<Arc<ClientConfig>> {
+        let roots = match private_ca_der {
+            Some(der) => {
+                let mut store = RootCertStore::empty();
+                store
+                    .add(CertificateDer::from(der.to_vec()))
+                    .map_err(|_| INVALID_PINS)?;
+                store
+            }
+            None => RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            },
+        };
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|_| INVALID_PINS)?;
+        let verifier = Arc::new(PinnedServerCertVerifier {
+            inner: webpki,
+            policy: self.clone(),
+        });
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| INVALID_PINS)?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        Ok(Arc::new(config))
     }
 
     /// Construct a policy directly for a validated HTTPS origin and pin set
@@ -235,20 +292,90 @@ fn pins_scalar(text: &str) -> Result<Option<&str>> {
     Ok(raw)
 }
 
+/// Returns true if the YAML contains a valid top-level `update_service_spki_pins`
+/// declaration (or propagates an error if malformed).
+pub(crate) fn has_spki_pins_declaration(text: &str) -> Result<bool> {
+    Ok(pins_scalar(text)?.is_some())
+}
+
+/// Legacy and non-protocol-3 packages cannot declare `update_service_spki_pins`.
+pub(crate) fn reject_other_protocol_spki_pins(text: &str) -> Result<()> {
+    match pins_scalar(text) {
+        Ok(None) => Ok(()),
+        Err(Error::Malformed) if !text.to_ascii_lowercase().contains(SPKI_PINS_KEY) => Ok(()),
+        _ => Err(INVALID_PINS),
+    }
+}
+
+/// Rustls `ServerCertVerifier` enforcing standard WebPKI/CA chain + hostname
+/// verification BEFORE checking the operator-configured SPKI SHA-256 pin set.
+#[derive(Debug)]
+pub(crate) struct PinnedServerCertVerifier {
+    pub(crate) inner: Arc<WebPkiServerVerifier>,
+    pub(crate) policy: SpkiPinPolicy,
+}
+
+impl ServerCertVerifier for PinnedServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        // 1. Standard WebPKI chain AND hostname verification ALWAYS runs first.
+        let verified = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        // 2. Enforce SPKI pin set against the verified chain.
+        let inter_slices: Vec<&[u8]> = intermediates.iter().map(|c| c.as_ref()).collect();
+        self.policy
+            .verify_verified_chain(end_entity.as_ref(), &inter_slices)
+            .map_err(|err| {
+                TlsError::InvalidCertificate(CertificateError::Other(rustls::OtherError(
+                    Arc::new(err),
+                )))
+            })?;
+        Ok(verified)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustls::{
-        client::{
-            danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-            WebPkiServerVerifier,
-        },
-        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+        pki_types::{pem::PemObject, PrivateKeyDer},
         time_provider::TimeProvider,
-        CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError,
-        RootCertStore, ServerConfig, ServerConnection, SignatureScheme,
+        ClientConnection, ServerConfig, ServerConnection,
     };
-    use std::{fs, io::Cursor, path::Path, sync::Arc, time::Duration};
+    use std::{fs, io::Cursor, path::Path, time::Duration};
 
     // Valid point inside the testdata/first-party-tls certificate validity windows.
     const TEST_NOW: u64 = 1_796_256_000; // 2026-12-03T00:00:00Z
@@ -258,64 +385,6 @@ mod tests {
     impl TimeProvider for FrozenClock {
         fn current_time(&self) -> Option<UnixTime> {
             Some(UnixTime::since_unix_epoch(Duration::from_secs(self.0)))
-        }
-    }
-
-    #[derive(Debug)]
-    struct PinnedServerCertVerifier {
-        inner: Arc<WebPkiServerVerifier>,
-        policy: SpkiPinPolicy,
-    }
-
-    impl ServerCertVerifier for PinnedServerCertVerifier {
-        fn verify_server_cert(
-            &self,
-            end_entity: &CertificateDer<'_>,
-            intermediates: &[CertificateDer<'_>],
-            server_name: &ServerName<'_>,
-            ocsp_response: &[u8],
-            now: UnixTime,
-        ) -> std::result::Result<ServerCertVerified, TlsError> {
-            // 1. Standard WebPKI chain AND hostname verification ALWAYS runs first.
-            let verified = self.inner.verify_server_cert(
-                end_entity,
-                intermediates,
-                server_name,
-                ocsp_response,
-                now,
-            )?;
-            // 2. Enforce SPKI pin set against the verified chain.
-            let inter_slices: Vec<&[u8]> = intermediates.iter().map(|c| c.as_ref()).collect();
-            self.policy
-                .verify_verified_chain(end_entity.as_ref(), &inter_slices)
-                .map_err(|err| {
-                    TlsError::InvalidCertificate(CertificateError::Other(
-                        rustls::OtherError(Arc::new(err)),
-                    ))
-                })?;
-            Ok(verified)
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
-            self.inner.verify_tls12_signature(message, cert, dss)
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
-            self.inner.verify_tls13_signature(message, cert, dss)
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.inner.supported_verify_schemes()
         }
     }
 
@@ -589,5 +658,129 @@ mod tests {
             None,
         )
         .expect("ordinary CA trust must accept valid non-first-party server");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn live_ureq_pinned_connector_enforces_spki_and_private_ca_boundary() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let previous = crate::time::unix_timestamp();
+        mock_instant::global::MockClock::set_system_time(Duration::from_secs(1893456000));
+
+        let update_ca = cert_bytes("update-ca.der");
+        let ip_leaf_pem = cert_bytes("ip-leaf.pem");
+        let ip_leaf_key = cert_bytes("ip-leaf-key.pem");
+        let foreign_leaf_pem = cert_bytes("foreign-leaf.pem");
+        let foreign_leaf_key = cert_bytes("foreign-leaf-key.pem");
+
+        let ip_der = CertificateDer::from_pem_slice(&ip_leaf_pem).unwrap();
+        let foreign_der = CertificateDer::from_pem_slice(&foreign_leaf_pem).unwrap();
+        let pin_ip = format_pin(&spki_sha256(ip_der.as_ref()).unwrap());
+        let pin_foreign = format_pin(&spki_sha256(foreign_der.as_ref()).unwrap());
+        let pin_backup = format_pin(&[0x42u8; 32]);
+
+        let spawn_https_once = |leaf_pem: Vec<u8>, key_pem: Vec<u8>| -> (u16, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let server_cfg = Arc::new(
+                ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        CertificateDer::pem_slice_iter(&leaf_pem)
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                            .unwrap(),
+                        PrivateKeyDer::from_pem_slice(&key_pem).unwrap(),
+                    )
+                    .unwrap(),
+            );
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let conn = ServerConnection::new(server_cfg).unwrap();
+                    let mut tls = rustls::StreamOwned::new(conn, &mut stream);
+                    let mut buf = [0u8; 1024];
+                    if tls.read(&mut buf).is_ok() {
+                        let _ = tls.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                        let _ = tls.flush();
+                    }
+                }
+            });
+            (port, handle)
+        };
+
+        // 1. Live ureq HTTPS request with matching IP leaf SPKI pin + private CA succeeds.
+        let (port_ok, h_ok) = spawn_https_once(ip_leaf_pem.clone(), ip_leaf_key.clone());
+        let base_ok = format!("https://127.0.0.1:{port_ok}");
+        let yaml_ok = format!(
+            "app_id: app\nbase_url: {base_ok}\nselection_protocol: 3\nsecurity_development_exceptions: false\nupdate_service_ca_der: {}\nupdate_service_spki_pins: {pin_ip},{pin_backup}\n",
+            STANDARD.encode(&update_ca)
+        );
+        let trust_ok = service_tls::ServiceTrust::admitted(&yaml_ok, &base_ok, false).unwrap();
+        assert!(trust_ok.applies_spki_pins(&format!("{base_ok}/api/v1/patches/check")));
+        assert!(!trust_ok.applies_spki_pins("https://storage.googleapis.com/download.flutter.io"));
+        let agent_ok = crate::network::bounded_agent_with_service_tls(
+            crate::security::TransportRule::HttpsOnly,
+            Duration::from_secs(5),
+            trust_ok.private_tls().unwrap(),
+            trust_ok.spki_pinned_client_config(true).unwrap(),
+        );
+        let body = agent_ok
+            .get(&format!("{base_ok}/health"))
+            .call()
+            .expect("matching live SPKI pin + private CA must succeed")
+            .into_body()
+            .read_to_string()
+            .unwrap();
+        assert_eq!(body, "ok");
+        h_ok.join().unwrap();
+
+        // 2. Live ureq HTTPS request with valid CA + valid IP SAN but UNPINNED SPKI fails closed.
+        let (port_bad, h_bad) = spawn_https_once(ip_leaf_pem.clone(), ip_leaf_key.clone());
+        let base_bad = format!("https://127.0.0.1:{port_bad}");
+        let yaml_bad = format!(
+            "app_id: app\nbase_url: {base_bad}\nselection_protocol: 3\nsecurity_development_exceptions: false\nupdate_service_ca_der: {}\nupdate_service_spki_pins: {pin_foreign},{pin_backup}\n",
+            STANDARD.encode(&update_ca)
+        );
+        let trust_bad = service_tls::ServiceTrust::admitted(&yaml_bad, &base_bad, false).unwrap();
+        let agent_bad = crate::network::bounded_agent_with_service_tls(
+            crate::security::TransportRule::HttpsOnly,
+            Duration::from_secs(5),
+            trust_bad.private_tls().unwrap(),
+            trust_bad.spki_pinned_client_config(true).unwrap(),
+        );
+        assert!(
+            agent_bad.get(&format!("{base_bad}/health")).call().is_err(),
+            "unpinned SPKI over live TCP TLS must be rejected"
+        );
+        h_bad.join().unwrap();
+
+        // 3. Unauthorized path with allow_private_ca=false must NOT trust the private CA.
+        let (port_no_ca, h_no_ca) = spawn_https_once(ip_leaf_pem, ip_leaf_key);
+        let base_no_ca = format!("https://127.0.0.1:{port_no_ca}");
+        let agent_no_ca = crate::network::bounded_agent_with_service_tls(
+            crate::security::TransportRule::HttpsOnly,
+            Duration::from_secs(5),
+            None,
+            trust_ok.spki_pinned_client_config(false).unwrap(),
+        );
+        assert!(
+            agent_no_ca.get(&format!("{base_no_ca}/other")).call().is_err(),
+            "allow_private_ca=false must refuse private CA even when SPKI pin matches"
+        );
+        h_no_ca.join().unwrap();
+
+        // 4. Reject update_service_spki_pins on non-protocol-3 configs.
+        assert!(reject_other_protocol_spki_pins(&yaml_ok).is_err());
+        assert!(reject_other_protocol_spki_pins("app_id: app\n").is_ok());
+
+        // Prevent unused warning on foreign key bytes in fixture.
+        assert!(!foreign_leaf_key.is_empty());
+        mock_instant::global::MockClock::set_system_time(Duration::from_secs(previous));
     }
 }

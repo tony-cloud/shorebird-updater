@@ -1,8 +1,8 @@
 //! Transport authority authenticated by the installed build manifest.
-use super::{secure_url, Error, Result};
+use super::{secure_url, spki_pins, Error, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use url::{Host, Url};
 use x509_parser::{
@@ -27,10 +27,13 @@ const INVALID: Error = Error("invalid_update_service_ca");
 pub(crate) struct ServiceTrust {
     base: Url,
     private: Option<PrivateRoot>,
+    spki_pins: Option<spki_pins::SpkiPinPolicy>,
+    pinned_client_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 #[derive(Debug)]
 struct PrivateRoot {
+    der: Vec<u8>,
     tls: TlsConfig,
     not_before: i64,
     not_after: i64,
@@ -41,7 +44,8 @@ impl ServiceTrust {
     pub(super) fn admitted(text: &str, base: &str, development: bool) -> Result<Self> {
         super::ensure(text.len() <= MAX_COMPILED_YAML_BYTES, Error::Malformed)?;
         let certificate = ca_scalar(text)?;
-        let base_url = parse_base(base, certificate.is_some())?;
+        let has_spki_pins = spki_pins::has_spki_pins_declaration(text)?;
+        let base_url = parse_base(base, certificate.is_some() || has_spki_pins)?;
         let private = match certificate {
             Some(encoded) => {
                 super::ensure(
@@ -55,9 +59,19 @@ impl ServiceTrust {
             }
             None => None,
         };
+        let origin = base_url.origin().ascii_serialization();
+        let spki_pins = spki_pins::SpkiPinPolicy::admitted_for_origin(text, &origin, development)?;
+        let pinned_client_config = match &spki_pins {
+            Some(policy) => Some(
+                policy.build_pinned_client_config(private.as_ref().map(|r| r.der.as_slice()))?,
+            ),
+            None => None,
+        };
         Ok(Self {
             base: base_url,
             private,
+            spki_pins,
+            pinned_client_config,
         })
     }
 
@@ -123,6 +137,41 @@ impl ServiceTrust {
     pub(crate) fn private_tls(&self) -> Result<Option<TlsConfig>> {
         self.check_private_time()?;
         Ok(self.private.as_ref().map(|root| root.tls.clone()))
+    }
+
+    /// Returns the SPKI-pinned Rustls `ClientConfig` when operator SPKI pins
+    /// are declared. Only trusts `update_service_ca_der` when `allow_private_ca`
+    /// is true (preserving P4's strict private-CA path authorization boundary);
+    /// otherwise verifies against standard WebPKI roots plus the SPKI pin set.
+    pub(crate) fn spki_pinned_client_config(
+        &self,
+        allow_private_ca: bool,
+    ) -> Result<Option<Arc<rustls::ClientConfig>>> {
+        let Some(policy) = &self.spki_pins else {
+            return Ok(None);
+        };
+        if allow_private_ca {
+            self.check_private_time()?;
+            return Ok(self.pinned_client_config.clone());
+        }
+        if self.private.is_none() {
+            return Ok(self.pinned_client_config.clone());
+        }
+        Ok(Some(policy.build_pinned_client_config(None)?))
+    }
+
+    /// True only when operator SPKI pins are declared AND `target_url` matches
+    /// the authenticated first-party origin. Public/external origins keep
+    /// ordinary WebPKI CA trust.
+    pub(crate) fn applies_spki_pins(&self, target_url: &str) -> bool {
+        self.spki_pins
+            .as_ref()
+            .is_some_and(|policy| policy.applies_to_url(target_url))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spki_pins(&self) -> Option<&spki_pins::SpkiPinPolicy> {
+        self.spki_pins.as_ref()
     }
 
     pub(crate) fn check_private_time(&self) -> Result<()> {
@@ -273,6 +322,7 @@ impl PrivateRoot {
             .root_certs(RootCerts::new_with_certs(&[trust_anchor]))
             .build();
         Ok(Self {
+            der,
             tls,
             not_before,
             not_after,
