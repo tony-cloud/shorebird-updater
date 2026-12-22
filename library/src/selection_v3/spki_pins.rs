@@ -779,6 +779,38 @@ mod tests {
         assert!(reject_other_protocol_spki_pins(&yaml_ok).is_err());
         assert!(reject_other_protocol_spki_pins("app_id: app\n").is_ok());
 
+        // 5. Redirect scope checks: external CDN origin drops both private CA and SPKI pins;
+        //    unauthorized first-party path drops private CA while retaining SPKI pin scope.
+        let sha = "a".repeat(64);
+        let authorized_delivery = format!("{base_ok}/storage/dl/releases/immutable-v3/deliveries/{sha}");
+        let unauthorized_same_origin = format!("{base_ok}/other/path");
+        let external_cdn = format!("https://cdn.example.net/releases/{sha}");
+        assert!(trust_ok.authorizes_private_delivery(&authorized_delivery, true, &sha));
+        assert!(trust_ok.applies_spki_pins(&authorized_delivery));
+        assert!(
+            !trust_ok.continues_private_delivery(
+                &unauthorized_same_origin,
+                &url::Url::parse(&unauthorized_same_origin).unwrap(),
+                true,
+                &sha,
+            ),
+            "redirect to non-delivery path on same origin must drop private CA authority"
+        );
+        assert!(trust_ok.applies_spki_pins(&unauthorized_same_origin));
+        assert!(
+            !trust_ok.continues_private_delivery(
+                &external_cdn,
+                &url::Url::parse(&external_cdn).unwrap(),
+                true,
+                &sha,
+            ),
+            "redirect to external CDN must drop private CA authority"
+        );
+        assert!(
+            !trust_ok.applies_spki_pins(&external_cdn),
+            "external CDN origin must not inherit first-party SPKI pins"
+        );
+
         // Prevent unused warning on foreign key bytes in fixture.
         assert!(!foreign_leaf_key.is_empty());
         mock_instant::global::MockClock::set_system_time(Duration::from_secs(previous));
