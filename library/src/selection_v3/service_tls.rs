@@ -75,6 +75,11 @@ impl ServiceTrust {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn admitted_for_test(text: &str, base: &str, development: bool) -> Result<Self> {
+        Self::admitted(text, base, development)
+    }
+
     pub(crate) fn control_endpoint(&self, operation: &str) -> String {
         format!(
             "{}/api/v1/patches/{operation}",

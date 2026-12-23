@@ -1314,9 +1314,11 @@ pub(crate) fn content_readiness(
                 return Ok(ContentReadiness::Invalid(number));
             }
             let path = state.lifecycle().installed_artifact_path(number);
-            match std::fs::metadata(&path) {
+            match std::fs::symlink_metadata(&path) {
                 Ok(meta)
-                    if meta.len() == size && crate::cache::hash_file(&path)? == delivery.hash =>
+                    if meta.is_file()
+                        && meta.len() == size
+                        && crate::cache::hash_file(&path)? == delivery.hash =>
                 {
                     Ok(ContentReadiness::Ready(number))
                 }
@@ -1331,11 +1333,12 @@ pub(crate) fn content_readiness(
             ciphertext_size, ..
         }) if grant.descriptor().scope.runtime_profile == "native-aot" => {
             let path = crate::native_cache::transport_path(config, number);
-            match std::fs::metadata(&path) {
+            match std::fs::symlink_metadata(&path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(ContentReadiness::Missing(number))
                 }
                 Err(error) => return Err(error.into()),
+                Ok(meta) if !meta.is_file() => return Ok(ContentReadiness::Missing(number)),
                 Ok(_) => (),
             }
             match crate::encrypted_patch::validate_ciphertext(

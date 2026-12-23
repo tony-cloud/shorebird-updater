@@ -91,10 +91,13 @@ impl MemoryWriter {
 }
 impl Write for MemoryWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.mapping.len() - self.written {
+        if bytes.len() > self.mapping.len().saturating_sub(self.written) {
             return Err(std::io::Error::other(ResourceLimit));
         }
-        let end = self.written + bytes.len();
+        let end = self
+            .written
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other(ResourceLimit))?;
         self.mapping[self.written..end].copy_from_slice(bytes);
         self.written = end;
         Ok(bytes.len())
@@ -112,7 +115,8 @@ pub(crate) fn reconstruct_memory(
     size_hint: u64,
 ) -> Result<VerifiedMemory> {
     let output = MemoryWriter::new(size_hint, config.native_options.max_image_bytes)?;
-    let (output, size) = reconstruct(config, patch, client_id, ciphertext, output)?;
+    let (output, size) =
+        reconstruct_bounded(config, patch, client_id, ciphertext, Some(size_hint), output)?;
     output.verify(patch, size, config.patch_public_key.as_deref())
 }
 
@@ -227,12 +231,17 @@ impl<W: Write> BoundedHashWriter<W> {
 }
 impl<W: Write> Write for BoundedHashWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() as u64 > self.limit - self.written {
+        if bytes.len() as u64 > self.limit.saturating_sub(self.written) {
             return Err(std::io::Error::other(ResourceLimit));
         }
         let count = self.inner.write(bytes)?;
+        let next_written = self
+            .written
+            .checked_add(count as u64)
+            .filter(|&w| w <= self.limit)
+            .ok_or_else(|| std::io::Error::other(ResourceLimit))?;
         self.hash.update(&bytes[..count]);
-        self.written += count as u64;
+        self.written = next_written;
         Ok(count)
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -278,7 +287,7 @@ pub(crate) fn inflate_limits(image_bytes: u64) -> Result<crate::updater::Inflate
     // match. Allow two additional controls for initial seek and termination.
     // Each control has three varints (at most ten bytes each), and the diff
     // has an eight-byte header and one payload byte per reconstructed byte.
-    let controls = image_bytes / 9 + 2;
+    let controls = (image_bytes / 9).saturating_add(2);
     let diff_bytes = u128::from(image_bytes) + 8 + 30 * u128::from(controls);
     let diff_bytes = u64::try_from(diff_bytes).unwrap_or(u64::MAX);
     Ok(crate::updater::InflateLimits {
@@ -296,7 +305,31 @@ pub(crate) fn reconstruct<W: Write>(
     ciphertext: &Path,
     output: W,
 ) -> Result<(W, u64)> {
-    let limits = inflate_limits(config.native_options.max_image_bytes)?;
+    reconstruct_bounded(config, patch, client_id, ciphertext, None, output)
+}
+
+/// Reconstructs an encrypted native patch into `output`, enforcing the smaller
+/// of `config.native_options.max_image_bytes` and `expected_size` (when known)
+/// BEFORE writing any byte beyond that bound, and verifying exact size on completion.
+pub(crate) fn reconstruct_bounded<W: Write>(
+    config: &UpdateConfig,
+    patch: &Patch,
+    client_id: &str,
+    ciphertext: &Path,
+    expected_size: Option<u64>,
+    output: W,
+) -> Result<(W, u64)> {
+    let effective_limit = match expected_size {
+        Some(expected) => {
+            ensure!(
+                expected > 0 && expected <= config.native_options.max_image_bytes,
+                ResourceLimit
+            );
+            expected.min(config.native_options.max_image_bytes)
+        }
+        None => config.native_options.max_image_bytes,
+    };
+    let limits = inflate_limits(effective_limit)?;
     let plaintext =
         crate::encrypted_patch::decrypt(config, patch, client_id, ciphertext).map_err(|error| {
             if config.selection_scope.is_some()
@@ -311,7 +344,7 @@ pub(crate) fn reconstruct<W: Write>(
         })?;
     let compressed_size = plaintext.len();
     let base = crate::updater::patch_base(config)?;
-    let mut output = BoundedHashWriter::new(output, config.native_options.max_image_bytes)?;
+    let mut output = BoundedHashWriter::new(output, effective_limit)?;
     crate::updater::inflate_reader_to_writer(
         plaintext,
         compressed_size,
@@ -320,6 +353,10 @@ pub(crate) fn reconstruct<W: Write>(
         limits,
     )?;
     let (output, size, hash) = output.finish();
+    ensure!(
+        size > 0 && expected_size.is_none_or(|expected| size == expected),
+        crate::UpdateError::CorruptPatch
+    );
     ensure!(hash == patch.hash, crate::UpdateError::CorruptPatch);
     crate::cache::check_patch_signature(
         &hash,
@@ -335,6 +372,10 @@ fn persist_ciphertext(config: &UpdateConfig, patch: &Patch, download: &Path) -> 
     let path = transport_path(config, patch.number);
     let parent = path.parent().context("Missing patch directory")?;
     std::fs::create_dir_all(parent)?;
+    ensure!(
+        std::fs::symlink_metadata(parent)?.is_dir(),
+        "Patch directory is not a regular directory"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -729,5 +770,125 @@ mod tests {
         assert!(file.set_len(0).is_err());
         assert!(file.set_len(100).is_err());
         assert_eq!(file.metadata().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn bounded_writer_and_materialize_enforce_smaller_bound_and_exact_size() {
+        // Writing beyond `min(expected_size, max_image_bytes)` fails BEFORE writing the overrun.
+        let mut backing = Vec::new();
+        {
+            let mut writer = BoundedHashWriter::new(&mut backing, 4).unwrap();
+            writer.write_all(b"ab").unwrap();
+            let err = writer.write_all(b"cde").unwrap_err();
+            assert!(is_resource_error(&err.into()));
+        }
+        assert_eq!(backing, b"ab");
+
+        // `materialize_approved` refuses size == 0 or size > max_image_bytes before running reconstruct.
+        #[derive(Clone, Debug)]
+        struct EmptyBase;
+        impl crate::ExternalFileProvider for EmptyBase {
+            fn open(&self) -> Result<Box<dyn crate::ReadSeek>> {
+                Ok(Box::new(std::io::Cursor::new(Vec::<u8>::new())))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::UpdateConfig {
+            selection_protocol: 3,
+            selection_package: None,
+            selection_scope: None,
+            selection_baseline: None,
+            native_options: crate::native_boot::NativeOptions {
+                capability: 2,
+                max_image_bytes: 8,
+            },
+            storage_dir: dir.path().to_path_buf(),
+            download_dir: dir.path().to_path_buf(),
+            auto_update: false,
+            channel: "stable".into(),
+            app_id: "app".into(),
+            release_version: "1.0.0".into(),
+            libapp_path: dir.path().join("base"),
+            #[cfg(target_os = "linux")]
+            protected_original: None,
+            base_url: "https://example.com".into(),
+            network_hooks: crate::network::NetworkHooks::default(),
+            file_provider: Box::new(EmptyBase),
+            patch_public_key: None,
+            patch_decryption_key_provider: None,
+            patch_decryption_key_provider_v2: None,
+            patch_verification: crate::yaml::PatchVerificationMode::Strict,
+            patch_response_verification: crate::yaml::PatchResponseVerificationMode::Required,
+        };
+        let mut called = false;
+        let err = materialize_approved(&cfg, 9, &"0".repeat(64), |_| {
+            called = true;
+            Ok(())
+        })
+        .err()
+        .unwrap();
+        assert!(err.is::<ResourceLimit>());
+        assert!(!called);
+
+        let err = materialize_approved(&cfg, 0, &"0".repeat(64), |_| {
+            called = true;
+            Ok(())
+        })
+        .err()
+        .unwrap();
+        assert!(err.is::<ResourceLimit>());
+        assert!(!called);
+
+        // When signed artifact size (4) < max_image_bytes (8), attempting to write 5 bytes
+        // fails at byte 4 before writing beyond the signed size, and short write (3) fails as CorruptPatch.
+        let hash4 = hex::encode(Sha256::digest(b"abcd"));
+        let err = materialize_approved(&cfg, 4, &hash4, |w| {
+            w.write_all(b"abc")?;
+            w.write_all(b"de")?;
+            Ok(())
+        })
+        .err()
+        .unwrap();
+        assert!(is_resource_error(&err));
+
+        let err = materialize_approved(&cfg, 4, &hash4, |w| {
+            w.write_all(b"abc")?;
+            Ok(())
+        })
+        .err()
+        .unwrap();
+        assert_eq!(
+            err.downcast_ref::<crate::UpdateError>(),
+            Some(&crate::UpdateError::CorruptPatch)
+        );
+
+        let ok = materialize_approved(&cfg, 4, &hash4, |w| {
+            w.write_all(b"abcd")?;
+            Ok(())
+        })
+        .unwrap();
+        match ok {
+            NativeImage::Memory(mem) => assert_eq!(mem.bytes(), b"abcd"),
+            NativeImage::Sealed(_) => panic!("expected Memory"),
+        }
+
+        // `copy_installed_image` refuses symlinks.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let real = dir.path().join("real.so");
+            std::fs::write(&real, b"abcd").unwrap();
+            let link = dir.path().join("link.so");
+            symlink(&real, &link).unwrap();
+            let patch = Patch {
+                number: 1,
+                hash: hash4,
+                download_url: "unused".into(),
+                hash_signature: None,
+                encryption: None,
+            };
+            cfg.native_options.max_image_bytes = 8;
+            assert!(copy_installed_image(&cfg, &patch, &link, 4).is_err());
+        }
     }
 }

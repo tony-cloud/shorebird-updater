@@ -1292,3 +1292,42 @@ fn newer_authenticated_build_revocation_wins_with_missing_selection_and_content(
     assert_eq!(status["accepted"]["epoch"], "0");
     Ok(())
 }
+
+#[test]
+#[serial]
+fn native_image_enforces_max_image_bytes_before_key_lookup_and_download_v3_caps_limit() -> Result<()> {
+    let (mut fixture, selected) = Fixture::new(true)?;
+    let path = fixture.install(&selected)?;
+    let reads_before = fixture.provider.key_reads.load(Ordering::SeqCst);
+
+    // Lowering the engine's ResolveNativePatchMaxBytes budget below the signed
+    // artifact size must fail with ResourceLimit BEFORE reading ciphertext or
+    // invoking the key provider.
+    let signed_artifact_size =
+        number(&selected.statement.as_ref().unwrap().payload["artifact"]["size"])?;
+    fixture.config.native_options.max_image_bytes = signed_artifact_size - 1;
+    let err = materialize_native(&fixture.config, &selected, &path)
+        .err()
+        .expect("oversized artifact must fail");
+    assert!(err.is::<native_cache::ResourceLimit>(), "{err:#}");
+    assert_eq!(
+        fixture.provider.key_reads.load(Ordering::SeqCst),
+        reads_before,
+        "key provider must not be called when artifact exceeds max_image_bytes"
+    );
+
+    // download_v3 must enforce the hard 128 MiB (+ 16B tag) ceiling before calling hooks.
+    let tmp_dl = fixture.config.download_dir.join("too-big");
+    let dl_err = crate::network::download_v3(
+        &fixture.config,
+        &selected,
+        &tmp_dl,
+        crate::encrypted_patch::MAX_CIPHERTEXT_BYTES + 1,
+    )
+    .unwrap_err();
+    assert_eq!(
+        dl_err.downcast_ref::<UpdateError>(),
+        Some(&UpdateError::BadServerResponse)
+    );
+    Ok(())
+}

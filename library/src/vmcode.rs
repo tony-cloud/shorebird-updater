@@ -43,9 +43,27 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
+fn open_regular_file(path: &Path) -> anyhow::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .with_context(|| format!("Failed to open {path:?}"))?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Refusing non-regular vmcode file {path:?}"
+    );
+    Ok(file)
+}
+
 /// Whether the file at `path` starts with the `vmcode` magic.
 pub(crate) fn is_vmcode(path: &Path) -> anyhow::Result<bool> {
-    let mut file = std::fs::File::open(path).with_context(|| format!("Failed to open {path:?}"))?;
+    let mut file = open_regular_file(path)?;
     let mut magic = [0u8; 8];
     match file.read_exact(&mut magic) {
         Ok(()) => Ok(magic == VMCODE_MAGIC),
@@ -125,8 +143,7 @@ pub(crate) fn verify_against_base(
     vmcode_path: &Path,
     base: &mut dyn ReadSeek,
 ) -> anyhow::Result<()> {
-    let mut file = std::fs::File::open(vmcode_path)
-        .with_context(|| format!("Failed to open {vmcode_path:?}"))?;
+    let mut file = open_regular_file(vmcode_path)?;
     let len = file.metadata()?.len();
     let header = parse_header(&mut file, len)?;
 

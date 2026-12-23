@@ -3,12 +3,24 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use std::path::Path;
 
-/// Reads the file at `path` and returns the SHA-256 hash of its contents as a String.
+/// Reads the regular file at `path` (refusing symlinks and special files) and
+/// returns the SHA-256 hash of its contents as a hex string.
 pub fn hash_file<P: AsRef<Path>>(path: P) -> Result<String> {
     use sha2::{Digest, Sha256}; // `Digest` is needed for `Sha256::new()`;
     use std::io::Read;
 
-    let mut file = std::fs::File::open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path)?;
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Refusing to hash non-regular file"
+    );
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -250,5 +262,25 @@ mod tests {
     fn is_ok_if_signature_is_valid() {
         let result = super::check_signature(MESSAGE, SIGNATURE, PUBLIC_KEY);
         assert!(result.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_file_refuses_symlink_and_fifo() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = TempDir::new().unwrap();
+        let target = temp_dir.path().join("real.bin");
+        std::fs::write(&target, b"hello").unwrap();
+
+        let link = temp_dir.path().join("link.bin");
+        symlink(&target, &link).unwrap();
+        assert!(super::hash_file(&link).is_err());
+
+        let fifo = temp_dir.path().join("pipe.bin");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(super::hash_file(&fifo).is_err());
     }
 }

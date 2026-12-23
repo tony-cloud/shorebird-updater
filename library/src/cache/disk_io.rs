@@ -1,11 +1,14 @@
 use crate::file_errors::{FileOperation, IoResultExt};
-use anyhow::{bail, Context};
+use anyhow::{ensure, Context};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
-    fs::File,
-    io::{BufReader, BufWriter, Write},
+    fs::OpenOptions,
+    io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
+
+/// Upper bound on updater JSON state/pointer/authentication files read from disk.
+const MAX_STATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 pub fn write<S, P>(serializable: &S, path: &P) -> anyhow::Result<()>
 where
@@ -36,7 +39,30 @@ where
     // flush error (we unwrap `BufWriter` below), and on-disk `path` is only
     // replaced by a fully-written sibling via an atomic `rename`.
     let temp_path = temp_sibling_path(path_as_ref);
-    let file = File::create(&temp_path).with_file_context(FileOperation::CreateFile, &temp_path)?;
+    // Remove a leftover regular file or symlink at the sibling temp path
+    // without following it, while leaving directories untouched so fault
+    // injection / unexpected directory collisions still fail closed.
+    match std::fs::symlink_metadata(&temp_path) {
+        Ok(meta) if !meta.is_dir() => {
+            std::fs::remove_file(&temp_path)
+                .with_file_context(FileOperation::DeleteFile, &temp_path)?;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_file_context(FileOperation::GetMetadata, &temp_path);
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(&temp_path)
+        .with_file_context(FileOperation::CreateFile, &temp_path)?;
     if let Err(err) = serialize_and_flush(serializable, file)
         .with_context(|| format!("failed to serialize to {temp_path:?}"))
     {
@@ -44,8 +70,13 @@ where
         let _ = std::fs::remove_file(&temp_path);
         return Err(err);
     }
-    std::fs::rename(&temp_path, path_as_ref)
+    if let Err(err) = std::fs::rename(&temp_path, path_as_ref)
         .with_file_context(FileOperation::RenameFile, &temp_path)
+    {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Serializes `value` as pretty JSON into `writer`, then explicitly unwraps
@@ -82,13 +113,35 @@ where
     shorebird_debug!("Reading from {:?}", path.as_ref());
 
     let path_as_ref = path.as_ref();
-    if !path_as_ref.exists() {
-        bail!("File {} does not exist", path_as_ref.display());
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-
-    let file = File::open(path_as_ref).with_file_context(FileOperation::ReadFile, path_as_ref)?;
-    let reader = BufReader::new(file);
-    serde_json::from_reader(reader)
+    let file = options
+        .open(path_as_ref)
+        .with_file_context(FileOperation::ReadFile, path_as_ref)?;
+    let metadata = file
+        .metadata()
+        .with_file_context(FileOperation::GetMetadata, path_as_ref)?;
+    ensure!(
+        metadata.is_file() && metadata.len() <= MAX_STATE_FILE_BYTES,
+        "State file {:?} is not a regular file or exceeds its size limit",
+        path_as_ref
+    );
+    let mut bytes = Vec::new();
+    BufReader::new(file)
+        .take(MAX_STATE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_file_context(FileOperation::ReadFile, path_as_ref)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_STATE_FILE_BYTES,
+        "State file {:?} exceeds its size limit",
+        path_as_ref
+    );
+    serde_json::from_slice(&bytes)
         .with_context(|| format!("failed to deserialize from {path_as_ref:?}"))
 }
 
@@ -220,5 +273,49 @@ mod test {
             .unwrap_err()
             .to_string()
             .contains("simulated flush failure"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_does_not_follow_symlink_at_temp_sibling_and_read_rejects_symlink_fifo_and_oversized()
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let temp_dir = TempDir::new().unwrap();
+        let outside = temp_dir.path().join("outside_secret.txt");
+        std::fs::write(&outside, b"do not clobber").unwrap();
+
+        // Symlink at `state.json.tmp` must be unlinked, never followed.
+        let state_path = temp_dir.path().join("state.json");
+        let tmp_link = temp_dir.path().join("state.json.tmp");
+        symlink(&outside, &tmp_link).unwrap();
+        super::write(
+            &TestStruct {
+                a: 7,
+                b: "safe".into(),
+            },
+            &state_path,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"do not clobber");
+        assert!(std::fs::symlink_metadata(&state_path).unwrap().is_file());
+
+        // Reading through a symlink must fail closed.
+        let link_path = temp_dir.path().join("link.json");
+        symlink(&state_path, &link_path).unwrap();
+        assert!(super::read::<TestStruct, _>(&link_path).is_err());
+
+        // Reading a FIFO must fail immediately without blocking.
+        let fifo_path = temp_dir.path().join("fifo.json");
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(super::read::<TestStruct, _>(&fifo_path).is_err());
+
+        // Reading an oversized state file (> MAX_STATE_FILE_BYTES) must fail closed.
+        let huge_path = temp_dir.path().join("huge.json");
+        let huge = std::fs::File::create(&huge_path).unwrap();
+        huge.set_len(super::MAX_STATE_FILE_BYTES + 1).unwrap();
+        assert!(super::read::<TestStruct, _>(&huge_path).is_err());
     }
 }

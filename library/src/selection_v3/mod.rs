@@ -822,8 +822,16 @@ pub(crate) fn device_body(kind: &str, bytes: &[u8]) -> Result<Value> {
         | "key-response" => wire::DEVICE,
         _ => return Err(Error::Malformed),
     };
-    let v = parse(bytes, cap, false)?;
-    shape(kind, &v)?;
+    let mut v = parse(bytes, cap, false)?;
+    if let Err(err) = shape(kind, &v) {
+        if kind == "key-response" {
+            if let Value::String(secret) = v["key"].take() {
+                let mut raw = secret.into_bytes();
+                crate::encrypted_patch::wipe(&mut raw);
+            }
+        }
+        return Err(err);
+    }
     match kind {
         "check-request" => validate_q(&v["request"])?,
         "challenge-request" => challenge::validate_challenge(&v, false)?,

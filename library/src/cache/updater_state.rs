@@ -221,23 +221,14 @@ impl UpdaterState {
     ) -> Self {
         for relative in SHOREBIRD_OWNED_PATHS {
             let path = cache_dir.join(relative);
-            if !path.exists() {
-                continue;
-            }
-            let result = if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            if let Err(e) = result {
+            if let Err(e) = super::lifecycle::remove_path_no_follow(&path) {
                 shorebird_error!("Failed to wipe {:?} on reset: {:?}", path, e);
             }
         }
-        // The download dir is fully shorebird-owned — wipe it whole.
-        if download_dir.exists() {
-            if let Err(e) = std::fs::remove_dir_all(download_dir) {
-                shorebird_error!("Failed to wipe download dir on reset: {:?}", e);
-            }
+        // The download dir is fully shorebird-owned — wipe it whole without
+        // following a symlink at `download_dir`.
+        if let Err(e) = super::lifecycle::remove_path_no_follow(download_dir) {
+            shorebird_error!("Failed to wipe download dir on reset: {:?}", e);
         }
 
         let mut state = Self::new(
@@ -730,5 +721,30 @@ mod tests {
             .mark_bad(1, BadReason::InstallHashMismatch)
             .unwrap();
         assert!(state.is_known_bad_patch(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn release_reset_unlinks_directory_symlinks_without_wiping_external_targets() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let sentinel = outside.path().join("important.txt");
+        std::fs::write(&sentinel, b"keep me").unwrap();
+
+        let _state = load(&tmp, "1.0.0+1");
+        let patches_link = tmp.path().join("patches");
+        let downloads_link = tmp.path().join("downloads");
+        let _ = std::fs::remove_dir_all(&patches_link);
+        let _ = std::fs::remove_dir_all(&downloads_link);
+        symlink(outside.path(), &patches_link).unwrap();
+        symlink(outside.path(), &downloads_link).unwrap();
+
+        let _next = load(&tmp, "1.0.0+2");
+        assert!(sentinel.exists(), "external directory target must not be wiped");
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"keep me");
+        assert!(std::fs::symlink_metadata(&patches_link).is_err());
+        assert!(std::fs::symlink_metadata(&downloads_link).is_err());
     }
 }

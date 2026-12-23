@@ -332,7 +332,7 @@ struct MeasuredFile {
 impl MeasuredFile {
     fn new(file: File, size: u64) -> Self {
         Self {
-            input: file.take(size + 1),
+            input: file.take(size.saturating_add(1)),
             hash: Sha256::new(),
             read: 0,
         }
@@ -392,7 +392,16 @@ fn install(
         &reconstructed
     };
     let revision = provisioning::check_point(installed, selected, selected.native())?;
-    File::open(&staging.0)?.sync_all()?;
+    {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        options.open(&staging.0)?.sync_all()?;
+    }
     config::with_config(|_| {
         #[cfg(test)]
         tests::before_install_publication()?;
@@ -450,13 +459,25 @@ fn native_image(
         .as_ref()
         .context("Missing artifact approval")?
         .payload;
+    let artifact_size = blob_size(&signed["artifact"])?;
+    // Enforce the smaller of ResolveNativePatchMaxBytes and the signed artifact
+    // size BEFORE reading ciphertext, resolving keys, or writing any output.
+    ensure!(
+        artifact_size > 0 && artifact_size <= config.native_options.max_image_bytes,
+        native_cache::ResourceLimit
+    );
+    let effective_limit = artifact_size.min(config.native_options.max_image_bytes);
     let delivery = &selected.online.payload["delivery"];
     let wire = &delivery["wire"];
     let encryption = &delivery["encryption"];
     let wire_size = blob_size(wire)?;
+    ensure!(
+        wire_size <= crate::encrypted_patch::MAX_CIPHERTEXT_BYTES,
+        native_cache::ResourceLimit
+    );
     let mut input = read_file(path, wire_size)?;
     let mut buffer = Vec::new();
-    let capacity = usize::try_from(wire_size)?;
+    let capacity = usize::try_from(wire_size).map_err(|_| native_cache::ResourceLimit)?;
     buffer
         .try_reserve_exact(capacity)
         .context(native_cache::ResourceLimit)?;
@@ -491,8 +512,7 @@ fn native_image(
         size as u64 == blob_size(transport)? && transport["sha256"] == digest(bytes.buffer()),
         UpdateError::CorruptPatch
     );
-    let artifact_size = blob_size(&signed["artifact"])?;
-    let limits = native_cache::inflate_limits(config.native_options.max_image_bytes)?;
+    let limits = native_cache::inflate_limits(effective_limit)?;
     native_cache::materialize_approved(config, artifact_size, selected.artifact_hash()?, |writer| {
         let base = updater::patch_base(config)?;
         updater::inflate_reader_to_writer(bytes, size as u64, base, writer, limits)
@@ -507,22 +527,35 @@ fn reconstruct_interpreter(selected: &Selection, transport: &Path, output: &Path
         .payload;
     let transport_size = blob_size(&statement["transport"])?;
     let artifact_size = blob_size(&statement["artifact"])?;
+    ensure!(
+        transport_size <= crate::network::MAX_DIFF_DOWNLOAD_BYTES
+            && artifact_size > 0
+            && artifact_size <= crate::network::MAX_DIFF_DOWNLOAD_BYTES,
+        native_cache::ResourceLimit
+    );
     // Open the actual transfer bytes once for both hashing and inflation.
     let input = read_file(transport, transport_size)?;
+    let capacity = usize::try_from(transport_size).map_err(|_| native_cache::ResourceLimit)?;
     let mut sealed = Vec::new();
     sealed
-        .try_reserve_exact(transport_size as usize)
+        .try_reserve_exact(capacity)
         .context(native_cache::ResourceLimit)?;
-    input.take(transport_size + 1).read_to_end(&mut sealed)?;
+    input
+        .take(transport_size.saturating_add(1))
+        .read_to_end(&mut sealed)?;
     ensure!(
         sealed.len() as u64 == transport_size
             && statement["transport"]["sha256"] == digest(&sealed),
         UpdateError::CorruptPatch
     );
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(output)?;
     let mut writer = BoundedHashWriter::new(file, artifact_size)?;
     updater::inflate_reader_to_writer(
         Cursor::new(sealed),

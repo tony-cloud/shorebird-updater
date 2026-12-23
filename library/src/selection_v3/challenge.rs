@@ -97,6 +97,30 @@ pub(crate) fn verify_proof(
         .verify(&proof_message(c)?, &proof)
         .map_err(|_| INVALID)
 }
+/// Verifies that `v` is a canonical standard base64 encoding of a 32-byte key,
+/// wiping every decoded and re-encoded temporary buffer before returning.
+fn verify_canonical_secret_key_b64(v: &Value) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let text = v.as_str().ok_or(Error::Malformed)?;
+    ensure(text.len() == 44, Error::Malformed)?;
+    let mut raw = [0u8; 36];
+    let decoded = STANDARD.decode_slice(text.as_bytes(), &mut raw);
+    let result = match decoded {
+        Ok(32) => {
+            let mut reencoded = [0u8; 44];
+            let matches = STANDARD
+                .encode_slice(&raw[..32], &mut reencoded)
+                .is_ok_and(|len| len == 44 && reencoded.as_slice() == text.as_bytes());
+            crate::encrypted_patch::wipe(&mut reencoded);
+            ensure(matches, Error::Malformed)
+        }
+        _ => Err(Error::Malformed),
+    };
+    crate::encrypted_patch::wipe(&mut raw);
+    result
+}
+
 pub(crate) fn verify_redemption(
     response: &Value,
     challenge: &Value,
@@ -114,10 +138,7 @@ pub(crate) fn verify_redemption(
         )
     } else {
         shape("key-response", response)?;
-        let mut key = unb64(&response["key"], 32, false)?;
-        let length = key.len();
-        crate::encrypted_patch::wipe(&mut key);
-        ensure(length == 32, Error::Malformed)?;
+        verify_canonical_secret_key_b64(&response["key"])?;
         ensure(
             &response["statement_sha256"] == statement
                 && same(
@@ -133,5 +154,32 @@ pub(crate) fn verify_redemption(
                 ),
             INVALID,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn verify_canonical_secret_key_b64_accepts_32_byte_canonical_and_rejects_bad_inputs() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let valid = STANDARD.encode([0x42u8; 32]);
+        assert!(verify_canonical_secret_key_b64(&json!(valid)).is_ok());
+
+        // Non-canonical trailing bits in last base64 character (32 bytes = 256 bits,
+        // 44 base64 chars with "==" padding has 4 spare bits in char index 41).
+        let mut non_canonical = valid.into_bytes();
+        non_canonical[42] = b'B'; // corrupt padding
+        assert!(
+            verify_canonical_secret_key_b64(&json!(String::from_utf8(non_canonical).unwrap()))
+                .is_err()
+        );
+        // Wrong length (31 bytes, 33 bytes, empty)
+        assert!(verify_canonical_secret_key_b64(&json!(STANDARD.encode([1u8; 31]))).is_err());
+        assert!(verify_canonical_secret_key_b64(&json!(STANDARD.encode([1u8; 33]))).is_err());
+        assert!(verify_canonical_secret_key_b64(&json!("")).is_err());
+        assert!(verify_canonical_secret_key_b64(&json!(123)).is_err());
     }
 }

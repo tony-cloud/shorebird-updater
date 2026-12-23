@@ -283,6 +283,7 @@ fn bounded_artifact_response(
     let rule = policy.transport_rule();
     let started = Instant::now();
     let mut target = url::Url::parse(url).map_err(|_| invalid_download("Invalid artifact URL"))?;
+    let mut require_https = target.scheme() == "https" || v3_artifact.is_some();
     let mut private = v3_artifact.is_some_and(|artifact| {
         artifact
             .service
@@ -290,6 +291,12 @@ fn bounded_artifact_response(
     });
     for hop in 0..=MAX_ARTIFACT_REDIRECTS {
         validate_artifact_target(&target, &policy)?;
+        if require_https {
+            ensure!(
+                target.scheme() == "https",
+                invalid_download("Artifact redirect refused HTTPS downgrade")
+            );
+        }
         if v3_artifact.is_some() {
             ensure!(
                 target.scheme() == "https" && target.fragment().is_none(),
@@ -356,11 +363,23 @@ fn bounded_artifact_response(
             invalid_download("Artifact redirect refused")
         );
         let location = single_header(response.headers(), header::LOCATION)?
-            .filter(|value| !value.is_empty() && !value.starts_with('#'))
+            .filter(|value| {
+                !value.is_empty()
+                    && !value.starts_with('#')
+                    && !value.contains('\\')
+                    && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+            })
             .ok_or_else(|| invalid_download("Missing artifact redirect destination"))?;
         target = target
             .join(location)
             .map_err(|_| invalid_download("Invalid artifact redirect destination"))?;
+        if require_https {
+            ensure!(
+                target.scheme() == "https",
+                invalid_download("Artifact redirect refused HTTPS downgrade")
+            );
+        }
+        require_https |= target.scheme() == "https";
         private = private
             && v3_artifact.is_some_and(|artifact| {
                 artifact.service.continues_private_delivery(
@@ -380,6 +399,8 @@ fn validate_artifact_target(
 ) -> anyhow::Result<()> {
     ensure!(
         matches!(target.scheme(), "http" | "https")
+            && target.host().is_some()
+            && target.port() != Some(0)
             && target.username().is_empty()
             && target.password().is_none(),
         invalid_download("Invalid artifact URL origin")
@@ -455,19 +476,31 @@ fn download_bounded(
         } else {
             // A 200 ignores any requested range. Discard the old prefix.
             discard_download_file(dest)?;
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            options
                 .open(dest)
                 .with_file_context(FileOperation::CreateFile, dest)?
         };
+        let copy_limit = content_length
+            .unwrap_or(limit)
+            .checked_sub(offset)
+            .ok_or_else(|| invalid_download("Artifact offset exceeds declared size"))?;
         let written = copy_body_to_file(
             &mut response.into_body().as_reader(),
             &mut file,
             dest,
-            content_length.unwrap_or(limit) - offset,
+            copy_limit,
         )?;
-        let total_bytes = offset + written;
+        let total_bytes = offset
+            .checked_add(written)
+            .filter(|&total| total <= limit)
+            .ok_or_else(|| invalid_download("Artifact size exceeds its limit"))?;
         ensure!(
             content_length.is_none_or(|expected| total_bytes == expected),
             invalid_download("Artifact body is shorter than its declared size")
@@ -630,8 +663,14 @@ fn handle_network_result(
             e @ (ureq::Error::HostNotFound
             | ureq::Error::ConnectionFailed
             | ureq::Error::Timeout(_)
-            | ureq::Error::Io(_)),
+            | ureq::Error::Io(_)
+            | ureq::Error::Tls(_)),
         ) => Err(anyhow::Error::new(e).context(NetworkError::Transport)),
+        // Never echo raw URIs (which may include query tokens or credentials).
+        Err(ureq::Error::RequireHttpsOnly(_)) => {
+            bail!("Network request refused: HTTPS is required")
+        }
+        Err(ureq::Error::BadUri(_)) => bail!("Network request failed: invalid request URI"),
         Err(e) => bail!(e),
     }
 }
@@ -648,9 +687,11 @@ fn copy_body_to_file(
     limit: u64,
 ) -> anyhow::Result<u64> {
     let mut buf = vec![0u8; 64 * 1024];
-    let mut written = 0;
+    let mut written: u64 = 0;
     loop {
-        let remaining = limit - written;
+        let remaining = limit
+            .checked_sub(written)
+            .ok_or_else(|| invalid_download("Artifact body exceeds its size limit"))?;
         let read_size = remaining.saturating_add(1).min(buf.len() as u64) as usize;
         let n = match body.read(&mut buf[..read_size]) {
             Ok(0) => return Ok(written),
@@ -673,7 +714,9 @@ fn copy_body_to_file(
         );
         file.write_all(&buf[..n])
             .with_file_context(FileOperation::WriteFile, dest)?;
-        written += n as u64;
+        written = written
+            .checked_add(n as u64)
+            .ok_or_else(|| invalid_download("Artifact body exceeds its size limit"))?;
     }
 }
 
@@ -1764,6 +1807,327 @@ mod tests {
             redirect.assert();
             landed.assert();
         }
+
+        #[test]
+        #[serial_test::serial]
+        fn range_resume_rejects_u64_max_overflow_duplicate_headers_and_bad_chunked_suffix() {
+            crate::testing_reset_config();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("patch");
+
+            // Overflowing end == u64::MAX, start > end, and duplicate Content-Range/Content-Length.
+            for response in [
+                &b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-18446744073709551615/18446744073709551615\r\nContent-Length: 2\r\n\r\ncd"[..],
+                &b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-1/4\r\nContent-Length: 2\r\n\r\ncd"[..],
+                &b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 2\r\n\r\ncd"[..],
+                &b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\ncd"[..],
+                &b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nc\r\n0\r\n\r\n"[..],
+                &b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ncde\r\n0\r\n\r\n"[..],
+            ] {
+                std::fs::write(&path, b"ab").unwrap();
+                let (url, server) = super::raw_artifact_server(response, std::time::Duration::ZERO);
+                let err = super::super::download_to_path_default(
+                    &url,
+                    &path,
+                    2,
+                    4,
+                    super::super::TRANSFER_TIMEOUT,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<crate::UpdateError>(),
+                    Some(&crate::UpdateError::BadServerResponse),
+                    "{err:#}"
+                );
+                assert!(!path.exists());
+                server.join().unwrap();
+            }
+
+            // Valid open-ended 206 chunked resume with exact suffix succeeds.
+            std::fs::write(&path, b"ab").unwrap();
+            let (url, server) = super::raw_artifact_server(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/4\r\nTransfer-Encoding: chunked\r\n\r\n2\r\ncd\r\n0\r\n\r\n",
+                std::time::Duration::ZERO,
+            );
+            let res = super::super::download_to_path_default(
+                &url,
+                &path,
+                2,
+                4,
+                super::super::TRANSFER_TIMEOUT,
+            )
+            .unwrap();
+            assert_eq!(res.total_bytes, 4);
+            assert_eq!(res.content_length, Some(4));
+            assert_eq!(std::fs::read(&path).unwrap(), b"abcd");
+            server.join().unwrap();
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn artifact_redirect_rejects_bad_location_and_port_zero() {
+            crate::testing_reset_config();
+            let policy = crate::security::CompiledPolicy::legacy();
+            assert!(
+                validate_artifact_target(&url::Url::parse("https://example.com:0/p").unwrap(), &policy)
+                    .is_err()
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("patch");
+            for response in [
+                &b"HTTP/1.1 302 Found\r\nLocation: https://evil.example\\@good.example/p\r\nContent-Length: 0\r\n\r\n"[..],
+                &b"HTTP/1.1 302 Found\r\nLocation: https://example.com/a b\r\nContent-Length: 0\r\n\r\n"[..],
+            ] {
+                let (url, server) = super::raw_artifact_server(response, std::time::Duration::ZERO);
+                let err = super::super::download_to_path_default(
+                    &url,
+                    &path,
+                    0,
+                    16,
+                    super::super::TRANSFER_TIMEOUT,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<crate::UpdateError>(),
+                    Some(&crate::UpdateError::BadServerResponse)
+                );
+                assert!(!path.exists());
+                server.join().unwrap();
+            }
+        }
+
+        #[test]
+        fn handle_network_result_redacts_uris_and_classifies_tls_as_transport() {
+            let https_err = super::super::handle_network_result(Err(
+                ureq::Error::RequireHttpsOnly(
+                    "http://cdn.example.com/p?grant=top-secret-token".to_string(),
+                ),
+            ))
+            .unwrap_err();
+            assert!(!format!("{https_err:#}").contains("top-secret-token"));
+            assert!(!format!("{https_err:#}").contains("cdn.example.com"));
+
+            let uri_err = super::super::handle_network_result(Err(ureq::Error::BadUri(
+                "https://user:supersecret@cdn.example.com/p?token=secret-grant".to_string(),
+            )))
+            .unwrap_err();
+            assert!(!format!("{uri_err:#}").contains("supersecret"));
+            assert!(!format!("{uri_err:#}").contains("secret-grant"));
+
+            let tls_err =
+                super::super::handle_network_result(Err(ureq::Error::Tls("pin mismatch")))
+                    .unwrap_err();
+            assert_eq!(
+                tls_err.downcast_ref::<NetworkError>(),
+                Some(&NetworkError::Transport)
+            );
+        }
+
+        #[test]
+        #[serial_test::serial]
+        fn delivery_redirect_refuses_https_downgrade_and_drops_private_ca_and_pins_on_foreign_origin() {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            use rustls::{
+                pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+                ServerConfig, ServerConnection,
+            };
+            use std::{
+                io::{Read, Write},
+                net::TcpListener,
+                path::Path,
+                sync::Arc,
+                time::Duration,
+            };
+
+            crate::testing_reset_config();
+            let previous = crate::time::unix_timestamp();
+            mock_instant::global::MockClock::set_system_time(Duration::from_secs(1893456000));
+
+            let cert_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata/first-party-tls/certificates");
+            let ca_der = std::fs::read(cert_dir.join("update-ca.der")).unwrap();
+            let leaf_pem = std::fs::read(cert_dir.join("ip-leaf.pem")).unwrap();
+            let key_pem = std::fs::read(cert_dir.join("ip-leaf-key.pem")).unwrap();
+            let leaf_der = CertificateDer::from_pem_slice(&leaf_pem).unwrap();
+            let pin_ip = crate::selection_v3::spki_pins::format_pin(
+                &crate::selection_v3::spki_pins::spki_sha256(leaf_der.as_ref()).unwrap(),
+            );
+            let pin_backup = crate::selection_v3::spki_pins::format_pin(&[0x55u8; 32]);
+
+            let spawn_tls = |response: Vec<u8>| -> (u16, std::thread::JoinHandle<()>) {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let server_cfg = Arc::new(
+                    ServerConfig::builder_with_provider(provider)
+                        .with_safe_default_protocol_versions()
+                        .unwrap()
+                        .with_no_client_auth()
+                        .with_single_cert(
+                            CertificateDer::pem_slice_iter(&leaf_pem)
+                                .collect::<std::result::Result<Vec<_>, _>>()
+                                .unwrap(),
+                            PrivateKeyDer::from_pem_slice(&key_pem).unwrap(),
+                        )
+                        .unwrap(),
+                );
+                let handle = std::thread::spawn(move || {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                        let conn = ServerConnection::new(server_cfg).unwrap();
+                        let mut tls = rustls::StreamOwned::new(conn, &mut stream);
+                        let mut input = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while tls.read_exact(&mut byte).is_ok() {
+                            input.push(byte[0]);
+                            if input.len() > 8192 || input.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        if input.ends_with(b"\r\n\r\n") {
+                            let header = String::from_utf8_lossy(&input);
+                            let body_len = header
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())?
+                                })
+                                .unwrap_or(0);
+                            if body_len <= 8192 {
+                                let mut body = vec![0u8; body_len];
+                                if tls.read_exact(&mut body).is_ok() {
+                                    let _ = tls.write_all(&response);
+                                    let _ = tls.flush();
+                                }
+                            }
+                        }
+                    }
+                });
+                (port, handle)
+            };
+
+            let sha = "a".repeat(64);
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("artifact");
+
+            // 1. HTTPS -> HTTP downgrade on redirect is refused before touching the HTTP target.
+            let mut http_target = mockito::Server::new();
+            let http_mock = http_target
+                .mock("GET", "/downgraded")
+                .with_body("evil")
+                .expect(0)
+                .create();
+            let (port_down, h_down) = spawn_tls(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {}/downgraded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    http_target.url()
+                )
+                .into_bytes(),
+            );
+            let base_down = format!("https://127.0.0.1:{port_down}");
+            let yaml_down = format!(
+                "app_id: app\nbase_url: {base_down}\nselection_protocol: 3\nsecurity_development_exceptions: false\nupdate_service_ca_der: {}\nupdate_service_spki_pins: {pin_ip},{pin_backup}\n",
+                STANDARD.encode(&ca_der)
+            );
+            let service_down =
+                crate::selection_v3::service_tls::ServiceTrust::admitted_for_test(&yaml_down, &base_down, false)
+                    .unwrap();
+            let start_down = format!("{base_down}/storage/dl/releases/immutable-v3/deliveries/{sha}");
+            let err = super::super::download_bounded(
+                &start_down,
+                &dest,
+                0,
+                16,
+                Duration::from_secs(5),
+                Some(super::super::V3Artifact {
+                    service: &service_down,
+                    native: true,
+                    wire_sha256: &sha,
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("HTTPS downgrade"),
+                "unexpected error: {err:#}"
+            );
+            assert!(!dest.exists());
+            http_mock.assert();
+            h_down.join().unwrap();
+
+            // 2. Redirect from private-CA + SPKI-pinned first-party origin to a foreign HTTPS
+            //    origin (different port) drops private CA & SPKI pins: foreign server presenting
+            //    the private CA leaf MUST fail WebPKI verification instead of succeeding.
+            let (port_foreign, h_foreign) = spawn_tls(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil".to_vec(),
+            );
+            let (port_origin, h_origin) = spawn_tls(
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{port_foreign}/foreign\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes(),
+            );
+            let base_origin = format!("https://127.0.0.1:{port_origin}");
+            let yaml_origin = format!(
+                "app_id: app\nbase_url: {base_origin}\nselection_protocol: 3\nsecurity_development_exceptions: false\nupdate_service_ca_der: {}\nupdate_service_spki_pins: {pin_ip},{pin_backup}\n",
+                STANDARD.encode(&ca_der)
+            );
+            let service_origin = crate::selection_v3::service_tls::ServiceTrust::admitted_for_test(
+                &yaml_origin,
+                &base_origin,
+                false,
+            )
+            .unwrap();
+            let start_origin =
+                format!("{base_origin}/storage/dl/releases/immutable-v3/deliveries/{sha}");
+            let err = super::super::download_bounded(
+                &start_origin,
+                &dest,
+                0,
+                16,
+                Duration::from_secs(5),
+                Some(super::super::V3Artifact {
+                    service: &service_origin,
+                    native: true,
+                    wire_sha256: &sha,
+                }),
+            )
+            .unwrap_err();
+            assert!(!dest.exists(), "foreign private-CA redirect must fail: {err:#}");
+            h_origin.join().unwrap();
+            h_foreign.join().unwrap();
+
+            // 3. v3_control rejects duplicate or non-decimal Content-Length headers.
+            let (port_ctl, h_ctl) = spawn_tls(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec(),
+            );
+            let base_ctl = format!("https://127.0.0.1:{port_ctl}");
+            let yaml_ctl = format!(
+                "app_id: app\nbase_url: {base_ctl}\nselection_protocol: 3\nsecurity_development_exceptions: false\nupdate_service_ca_der: {}\n",
+                STANDARD.encode(&ca_der)
+            );
+            let service_ctl =
+                crate::selection_v3::service_tls::ServiceTrust::admitted_for_test(&yaml_ctl, &base_ctl, false)
+                    .unwrap();
+            let ctl_err = super::super::v3_control(
+                &service_ctl,
+                super::super::V3Control::Authority,
+                &serde_json::json!({
+                    "version": 3,
+                    "app_id": "11111111-1111-4111-8111-111111111111",
+                    "release_version": "1.0.0",
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                ctl_err.to_string().contains("Invalid control response length"),
+                "{ctl_err:#}"
+            );
+            h_ctl.join().unwrap();
+
+            mock_instant::global::MockClock::set_system_time(Duration::from_secs(previous));
+        }
     }
 }
 
@@ -1923,14 +2287,29 @@ fn v3_control_body(
         );
     }
     let cap = if no_store { 8192 } else { 256 * 1024 };
-    if let Some(length) = response.headers().get(header::CONTENT_LENGTH) {
+    ensure!(
+        single_header(response.headers(), header::CONTENT_ENCODING)
+            .map_err(|_| anyhow::anyhow!("Invalid control response encoding"))?
+            .is_none_or(|value| value.eq_ignore_ascii_case("identity")),
+        "Unexpected control response content encoding"
+    );
+    let declared_length = single_header(response.headers(), header::CONTENT_LENGTH)
+        .map_err(|_| anyhow::anyhow!("Invalid control response length"))?
+        .map(|value| {
+            decimal(value).ok_or_else(|| anyhow::anyhow!("Invalid control response length"))
+        })
+        .transpose()?;
+    if let Some(length) = declared_length {
+        ensure!(length <= cap as u64, "Invalid control response length");
+    }
+    if let Some(transfer) = single_header(response.headers(), header::TRANSFER_ENCODING)
+        .map_err(|_| anyhow::anyhow!("Invalid control response transfer encoding"))?
+    {
         ensure!(
-            length
-                .to_str()
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .is_some_and(|n| n <= cap),
-            "Invalid control response length"
+            transfer.eq_ignore_ascii_case("chunked")
+                && response.version() == ureq::http::Version::HTTP_11
+                && declared_length.is_none(),
+            "Invalid control response Transfer-Encoding or conflicting length"
         );
     }
     let mut body = Vec::new();
@@ -1967,6 +2346,15 @@ pub(crate) fn download_v3(
     let wire_sha256 = delivery["wire"]["sha256"]
         .as_str()
         .ok_or_else(|| invalid_download("Missing approved delivery hash"))?;
+    let max_limit = if selected.native() {
+        crate::encrypted_patch::MAX_CIPHERTEXT_BYTES
+    } else {
+        MAX_DIFF_DOWNLOAD_BYTES
+    };
+    ensure!(
+        limit <= max_limit,
+        invalid_download("Artifact size exceeds supported download limit")
+    );
     if let Some(download) = config.network_hooks.download_to_path_fn {
         crate::admission::grant()?;
         return download(url, path, 0);

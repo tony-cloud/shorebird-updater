@@ -54,6 +54,29 @@ const PATCHES_DIR: &str = "patches";
 const PATCH_STATE_FILE: &str = "state.json";
 const POINTERS_FILE: &str = "pointers.json";
 
+/// Removes a file, symlink (including dangling or directory symlinks), or real
+/// directory at `path` without ever following a symlink at `path`.
+pub(crate) fn remove_path_no_follow(path: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if meta.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+fn remove_file_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Per-patch lifecycle state. Persisted at `{root}/patches/{N}/state.json`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind")]
@@ -297,10 +320,9 @@ impl PatchLifecycle {
             Some(PatchState::Downloading {
                 hash, signature, ..
             }) => {
-                let size = self
-                    .download_artifact_path(n)
-                    .metadata()
+                let size = std::fs::symlink_metadata(self.download_artifact_path(n))
                     .ok()
+                    .filter(|m| m.is_file())
                     .map(|m| m.len());
                 (Some(hash), signature, size)
             }
@@ -351,28 +373,23 @@ impl PatchLifecycle {
     /// compressed download at `{download_root}/{N}` if any.
     fn delete_artifact_files(&self, n: usize) -> Result<()> {
         let dir = self.patch_dir(n);
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                if entry.file_name() == PATCH_STATE_FILE {
-                    continue;
-                }
-                let path = entry.path();
-                let result = if path.is_dir() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                };
-                if let Err(e) = result {
-                    shorebird_error!("Failed to remove {:?}: {:?}", path, e);
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if entry.file_name() == PATCH_STATE_FILE {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if let Err(e) = remove_path_no_follow(&path) {
+                        shorebird_error!("Failed to remove {:?}: {:?}", path, e);
+                    }
                 }
             }
         }
         // Compressed download lives in the cache root, not the patch dir.
         let download = self.download_artifact_path(n);
-        if download.exists() {
-            if let Err(e) = std::fs::remove_file(&download) {
-                shorebird_error!("Failed to remove {:?}: {:?}", download, e);
-            }
+        if let Err(e) = remove_path_no_follow(&download) {
+            shorebird_error!("Failed to remove {:?}: {:?}", download, e);
         }
         Ok(())
     }
@@ -381,14 +398,10 @@ impl PatchLifecycle {
     /// (including `state.json`) and `{download_root}/{N}`.
     fn forget_dir(&self, n: usize) -> Result<()> {
         let dir = self.patch_dir(n);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)?;
-        }
+        remove_path_no_follow(&dir)?;
         let download = self.download_artifact_path(n);
-        if download.exists() {
-            if let Err(e) = std::fs::remove_file(&download) {
-                shorebird_error!("Failed to remove {:?}: {:?}", download, e);
-            }
+        if let Err(e) = remove_path_no_follow(&download) {
+            shorebird_error!("Failed to remove {:?}: {:?}", download, e);
         }
         Ok(())
     }
@@ -509,9 +522,11 @@ impl PatchLifecycle {
                 hash: prior_hash,
                 signature: prior_sig,
             }) if same_offer(&prior_url, &prior_hash, prior_sig.as_deref()) => {
-                match std::fs::metadata(&download_path) {
-                    Ok(meta) => DownloadAction::Resume { offset: meta.len() },
-                    Err(_) => DownloadAction::Fresh,
+                match std::fs::symlink_metadata(&download_path) {
+                    Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                        DownloadAction::Resume { offset: meta.len() }
+                    }
+                    _ => DownloadAction::Fresh,
                 }
             }
             Some(PatchState::Downloading { .. }) => DownloadAction::Fresh,
@@ -519,9 +534,11 @@ impl PatchLifecycle {
                 url: prior_url,
                 hash: prior_hash,
                 signature: prior_sig,
-                ..
+                size,
             }) if same_offer(&prior_url, &prior_hash, prior_sig.as_deref()) => {
-                if download_path.exists() {
+                if std::fs::symlink_metadata(&download_path)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == size)
+                {
                     DownloadAction::Complete
                 } else {
                     DownloadAction::Fresh
@@ -835,10 +852,19 @@ impl PatchLifecycle {
             other => bail!("Patch {n} is not Installed: {other:?}"),
         };
         let path = self.installed_artifact_path(n);
-        if !path.exists() {
-            bail!("Patch {n} artifact missing at {}", path.display());
-        }
-        let actual_size = std::fs::metadata(&path)?.len();
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                bail!("Patch {n} artifact missing at {}", path.display());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(
+            meta.is_file(),
+            "Patch {n} artifact at {} is not a regular file",
+            path.display()
+        );
+        let actual_size = meta.len();
         if actual_size != expected_size {
             bail!(
                 "Patch {n} size {} on disk, expected {}",
@@ -923,12 +949,7 @@ impl PatchLifecycle {
                         // Anything in patches/ whose name isn't a patch
                         // number is corruption / leftover from prior
                         // versions / debug residue and is safe to remove.
-                        let result = if path.is_dir() {
-                            std::fs::remove_dir_all(&path)
-                        } else {
-                            std::fs::remove_file(&path)
-                        };
-                        if let Err(e) = result {
+                        if let Err(e) = remove_path_no_follow(&path) {
                             shorebird_error!(
                                 "Failed to remove unrecognized entry {:?}: {:?}",
                                 path,
@@ -967,12 +988,7 @@ impl PatchLifecycle {
             if keep {
                 continue;
             }
-            let result = if path.is_dir() {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
-            };
-            if let Err(e) = result {
+            if let Err(e) = remove_path_no_follow(&path) {
                 shorebird_error!("Failed to remove orphan download {:?}: {:?}", path, e);
             }
         }
@@ -997,11 +1013,9 @@ impl PatchLifecycle {
                     let entry = entry?;
                     if let Ok(n) = entry.file_name().to_string_lossy().parse::<usize>() {
                         if matches!(self.read_state(n), Some(PatchState::Installed { .. })) {
-                            std::fs::remove_dir_all(entry.path())?;
+                            remove_path_no_follow(&entry.path())?;
                             let download = self.download_artifact_path(n);
-                            if download.exists() {
-                                std::fs::remove_file(download)?;
-                            }
+                            remove_path_no_follow(&download)?;
                         } else {
                             // Legacy inflation may have crashed before its Installed
                             // state commit. Remove plaintext even for Downloaded,
@@ -1084,10 +1098,8 @@ impl PatchLifecycle {
         // The compressed bytes in the cache dir are no longer needed;
         // the dlc.vmcode is the canonical artifact going forward.
         let download = self.download_artifact_path(n);
-        if download.exists() {
-            if let Err(e) = std::fs::remove_file(&download) {
-                shorebird_error!("Failed to remove download file for patch {}: {:?}", n, e);
-            }
+        if let Err(e) = remove_file_if_present(&download) {
+            shorebird_error!("Failed to remove download file for patch {}: {:?}", n, e);
         }
         Ok(())
     }
@@ -2584,5 +2596,80 @@ mod native_cache_tests {
         lifecycle.abort_boot_retryable(1).unwrap();
         assert!(lifecycle.read_state(1).unwrap().is_installed());
         assert_eq!(lifecycle.pointers().next_boot_patch, Some(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decide_start_and_validate_and_cleanup_defend_against_symlinks_and_tampered_sizes() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut lifecycle =
+            PatchLifecycle::load_or_default(tmp.path().to_owned(), tmp.path().join("downloads"));
+        let external_dir = tempfile::tempdir().unwrap();
+        let external_file = external_dir.path().join("sentinel.txt");
+        std::fs::write(&external_file, b"untouched").unwrap();
+
+        // 1. Downloading state with symlink or 0-byte file must restart Fresh.
+        lifecycle
+            .record_download_started(1, "u", "h", None)
+            .unwrap();
+        let dl1 = lifecycle.download_artifact_path(1);
+        std::fs::create_dir_all(dl1.parent().unwrap()).unwrap();
+        symlink(&external_file, &dl1).unwrap();
+        assert_eq!(
+            lifecycle.decide_start(1, "u", "h", None),
+            DownloadAction::Fresh
+        );
+        std::fs::remove_file(&dl1).unwrap();
+        std::fs::write(&dl1, b"").unwrap();
+        assert_eq!(
+            lifecycle.decide_start(1, "u", "h", None),
+            DownloadAction::Fresh
+        );
+
+        // 2. Downloaded state with wrong size or symlink must restart Fresh.
+        lifecycle.record_download_complete(1, 9).unwrap();
+        std::fs::write(&dl1, b"short").unwrap();
+        assert_eq!(
+            lifecycle.decide_start(1, "u", "h", None),
+            DownloadAction::Fresh
+        );
+        std::fs::remove_file(&dl1).unwrap();
+        symlink(&external_file, &dl1).unwrap();
+        assert_eq!(
+            lifecycle.decide_start(1, "u", "h", None),
+            DownloadAction::Fresh
+        );
+
+        // 3. validate_installed_patch rejects symlink at dlc.vmcode.
+        lifecycle
+            .write_state(
+                2,
+                &PatchState::Installed {
+                    signature: None,
+                    size: 9,
+                },
+            )
+            .unwrap();
+        let installed2 = lifecycle.installed_artifact_path(2);
+        symlink(&external_file, &installed2).unwrap();
+        lifecycle.promote_to_next_boot(2).unwrap();
+        assert!(lifecycle
+            .validate_next_boot_patch(None, PatchVerificationMode::InstallOnly)
+            .is_err());
+
+        // 4. cleanup / forget_dir must unlink directory symlinks without traversing
+        //    into external directories, and must remove dangling download symlinks.
+        let sub_link = lifecycle.patch_dir(3);
+        std::fs::create_dir_all(sub_link.parent().unwrap()).unwrap();
+        symlink(external_dir.path(), &sub_link).unwrap();
+        let dangling_dl = lifecycle.download_artifact_path(3);
+        symlink(tmp.path().join("missing-target"), &dangling_dl).unwrap();
+        lifecycle.cleanup(3).unwrap();
+        assert!(external_file.exists());
+        assert_eq!(std::fs::read(&external_file).unwrap(), b"untouched");
+        assert!(std::fs::symlink_metadata(&sub_link).is_err());
+        assert!(std::fs::symlink_metadata(&dangling_dl).is_err());
     }
 }

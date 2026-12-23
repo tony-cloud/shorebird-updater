@@ -1069,7 +1069,18 @@ pub(crate) fn download_and_install_patch(
     };
     let discard_delivery = || -> anyhow::Result<()> {
         crate::network::discard_download_file(&download_path)?;
-        with_mut_state(|state| state.lifecycle().cleanup(patch.number))
+        with_mut_state(|state| {
+            // Never damage an already-installed patch directory when discarding
+            // a failed download transfer.
+            if state
+                .lifecycle()
+                .read_state(patch.number)
+                .is_some_and(|s| s.is_installed())
+            {
+                return Ok(());
+            }
+            state.lifecycle().cleanup(patch.number)
+        })
     };
 
     if matches!(action, DownloadAction::Complete) {
@@ -1243,7 +1254,13 @@ fn install_downloaded_patch(
         return Err(e);
     }
 
-    let installed_size = std::fs::metadata(&installed_path)?.len();
+    let installed_meta = std::fs::symlink_metadata(&installed_path)
+        .with_file_context(FileOperation::GetMetadata, &installed_path)?;
+    anyhow::ensure!(
+        installed_meta.is_file(),
+        UpdateError::CorruptPatch
+    );
+    let installed_size = installed_meta.len();
 
     with_mut_state(|state| {
         state
@@ -1320,10 +1337,27 @@ pub fn update(channel: Option<&str>) -> anyhow::Result<UpdateStatus> {
 /// The first 4 bytes of any zstd compressed frame.
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
-/// Validates that a downloaded patch file is a non-empty, valid zstd archive.
-fn validate_compressed_patch(patch_path: &Path) -> anyhow::Result<()> {
-    let metadata =
-        fs::metadata(patch_path).with_file_context(FileOperation::GetMetadata, patch_path)?;
+/// Opens a compressed patch file without following symlinks or blocking on
+/// special files, validates its size and zstd magic bytes, and rewinds to 0 so
+/// callers consume the exact validated handle (avoiding TOCTOU).
+fn open_compressed_patch(patch_path: &Path) -> anyhow::Result<(fs::File, u64)> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = options
+        .open(patch_path)
+        .with_file_context(FileOperation::ReadFile, patch_path)?;
+    let metadata = file
+        .metadata()
+        .with_file_context(FileOperation::GetMetadata, patch_path)?;
+    if !metadata.is_file() {
+        return Err(UpdateError::CorruptPatch)
+            .context(format!("Downloaded patch is not a regular file: {patch_path:?}"));
+    }
     let size = metadata.len();
     // These are content-corruption failures: the bytes we received are not a
     // usable patch. Tag each as `CorruptPatch` (as an inner marker, via
@@ -1339,8 +1373,11 @@ fn validate_compressed_patch(patch_path: &Path) -> anyhow::Result<()> {
             "Downloaded patch file is too small ({size} bytes) to be a valid zstd archive: {patch_path:?}"
         ));
     }
-    let mut file =
-        fs::File::open(patch_path).with_file_context(FileOperation::ReadFile, patch_path)?;
+    if size > crate::network::MAX_DIFF_DOWNLOAD_BYTES {
+        return Err(UpdateError::CorruptPatch).context(format!(
+            "Downloaded patch file ({size} bytes) exceeds maximum size: {patch_path:?}"
+        ));
+    }
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic)
         .with_file_context(FileOperation::ReadFile, patch_path)?;
@@ -1350,7 +1387,15 @@ fn validate_compressed_patch(patch_path: &Path) -> anyhow::Result<()> {
             (expected {ZSTD_MAGIC:02x?}, got {magic:02x?}). The download may be corrupt: {patch_path:?}"
         ));
     }
-    Ok(())
+    file.seek(std::io::SeekFrom::Start(0))
+        .with_file_context(FileOperation::ReadFile, patch_path)?;
+    Ok((file, size))
+}
+
+/// Validates that a downloaded patch file is a non-empty, valid zstd archive.
+#[cfg_attr(not(test), allow(dead_code))]
+fn validate_compressed_patch(patch_path: &Path) -> anyhow::Result<()> {
+    open_compressed_patch(patch_path).map(|_| ())
 }
 
 /// Read wrapper that counts bytes read into a shared `AtomicU64`.
@@ -1481,7 +1526,7 @@ impl<W: std::io::Write> std::io::Write for CountingWriter<W> {
             .load(std::sync::atomic::Ordering::Relaxed);
         if self
             .limit
-            .is_some_and(|limit| buf.len() as u64 > limit - written)
+            .is_some_and(|limit| buf.len() as u64 > limit.saturating_sub(written))
         {
             return Err(std::io::Error::new(
                 self.limit_error,
@@ -1564,11 +1609,8 @@ fn inflate<RS>(
 where
     RS: Read + Seek,
 {
-    validate_compressed_patch(patch_path)?;
-    let size = fs::metadata(patch_path)?.len();
-    let reader = std::io::BufReader::new(
-        fs::File::open(patch_path).with_file_context(FileOperation::ReadFile, patch_path)?,
-    );
+    let (file, size) = open_compressed_patch(patch_path)?;
+    let reader = std::io::BufReader::new(file);
     inflate_reader(reader, size, base_r, output_path, limits)
 }
 
@@ -1624,16 +1666,36 @@ where
     R: Read + Send + 'static,
     RS: Read + Seek,
 {
-    let output =
-        fs::File::create(output_path).with_file_context(FileOperation::CreateFile, output_path)?;
-    inflate_reader_to_writer(
+    let file_name = output_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("patch");
+    let temp_path = output_path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let output = options
+        .open(&temp_path)
+        .with_file_context(FileOperation::CreateFile, &temp_path)?;
+    let result = inflate_reader_to_writer(
         compressed_patch_r,
         patch_file_size,
         base_r,
         std::io::BufWriter::new(output),
         limits,
     )
-    .map_err(|e| {
+    .and_then(|()| {
+        fs::rename(&temp_path, output_path)
+            .with_file_context(FileOperation::RenameFile, &temp_path)
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result.map_err(|e| {
         if classify_failure(&e) == FailureCategory::CorruptPatch {
             e.context(format!(
                 "Patch data corruption detected while inflating patch into {}",
@@ -1682,7 +1744,9 @@ where
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
-    let deadline = std::time::Instant::now() + limits.timeout;
+    let deadline = std::time::Instant::now()
+        .checked_add(limits.timeout)
+        .unwrap_or_else(std::time::Instant::now);
 
     // Probe the base size by seeking to end, then reset. This also gives us
     // the first chance to discover problems with the base reader (e.g. an iOS
@@ -7768,6 +7832,118 @@ mod authenticated_transport_tests {
             0
         );
         testing_reset_config();
+        Ok(())
+    }
+
+    #[test]
+    #[serial]
+    fn invalid_transfer_discards_partial_without_damaging_existing_authorized_patch() -> Result<()>
+    {
+        let directory = TempDir::new()?;
+        init_authenticated_boot_test(&directory);
+        install_authenticated(1)?;
+        let patch1_path = directory.path().join("patches/1/dlc.vmcode");
+        let patch1_bytes = std::fs::read(&patch1_path)?;
+
+        let mut server = mockito::Server::new();
+        let bad_url = format!("{}/patch2", server.url());
+        let bad_mock = server
+            .mock("GET", "/patch2")
+            .with_status(206)
+            .with_header("content-range", "bytes 0-3/4")
+            .with_body("abcd")
+            .expect(1)
+            .create();
+        let bad_url_clone = bad_url.clone();
+        *TRANSPORT_URL_OVERRIDE.lock().unwrap() = Some(bad_url_clone);
+        crate::config::with_config_mut(|config| {
+            let hooks = &mut config.as_mut().unwrap().network_hooks;
+            hooks.download_to_path_fn = None;
+            hooks.patch_check_request_fn = |_url, request| {
+                use sha2::Digest;
+                let hash = hex::encode(sha2::Sha256::digest(b"patch2"));
+                let mut response = crate::network::PatchCheckResponse {
+                    authentication: None,
+                    patch_available: true,
+                    patch: Some(crate::network::Patch {
+                        number: 2,
+                        hash_signature: Some(crate::test_utils::sign_test_message(hash.as_bytes())),
+                        hash,
+                        download_url: TRANSPORT_URL_OVERRIDE
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap(),
+                        encryption: None,
+                    }),
+                    rolled_back_patch_numbers: None,
+                };
+                crate::response_auth::authenticate_test_response(&request, &mut response);
+                Ok(response)
+            };
+        });
+
+        let err = update(None).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<UpdateError>(),
+            Some(&UpdateError::BadServerResponse)
+        );
+        bad_mock.assert();
+
+        // Patch 2 partial state and download were cleaned up.
+        with_state(|state| {
+            assert!(state.lifecycle().read_state(2).is_none());
+            assert!(std::fs::symlink_metadata(state.lifecycle().download_artifact_path(2)).is_err());
+            Ok(())
+        })?;
+        // Existing authorized patch 1 is completely untouched.
+        assert_eq!(next_boot_patch()?.map(|p| p.number), Some(1));
+        assert_eq!(std::fs::read(&patch1_path)?, patch1_bytes);
+        validate_next_boot_patch()?;
+        testing_reset_config();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inflate_rejects_symlink_input_and_never_clobbers_symlink_output() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new()?;
+        let base = b"hello world";
+        let target = b"hello shorebird";
+        let mut compressed = std::io::Cursor::new(Vec::new());
+        patch::make_patch(base.to_vec(), target.to_vec(), &mut compressed);
+        let real_patch = dir.path().join("real.patch");
+        std::fs::write(&real_patch, compressed.get_ref())?;
+
+        // Symlink as compressed patch input must be rejected.
+        let link_patch = dir.path().join("link.patch");
+        symlink(&real_patch, &link_patch)?;
+        let out1 = dir.path().join("out1");
+        assert!(crate::updater::inflate(
+            &link_patch,
+            std::io::Cursor::new(base.to_vec()),
+            &out1,
+            crate::updater::InflateLimits::FILE,
+        )
+        .is_err());
+        assert!(!out1.exists());
+
+        // Symlink as output_path must be atomically replaced, NEVER clobbering target.
+        let outside = dir.path().join("outside.txt");
+        std::fs::write(&outside, b"do not touch")?;
+        let out_link = dir.path().join("out_link");
+        symlink(&outside, &out_link)?;
+        crate::updater::inflate(
+            &real_patch,
+            std::io::Cursor::new(base.to_vec()),
+            &out_link,
+            crate::updater::InflateLimits::FILE,
+        )?;
+        assert_eq!(std::fs::read(&outside)?, b"do not touch");
+        assert!(std::fs::symlink_metadata(&out_link)?.is_file());
+        assert_eq!(std::fs::read(&out_link)?, target);
         Ok(())
     }
 }

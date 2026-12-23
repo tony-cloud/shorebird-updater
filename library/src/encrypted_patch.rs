@@ -417,7 +417,9 @@ fn decrypt_with_context(
     let (aad, nonce, transport_hash) =
         validate_context(metadata, patch, &config.app_id, platform, arch, client_id)?;
     let (mut file, size) = open_ciphertext(path)?;
-    let mut bytes = allocate_plaintext(size as usize)?;
+    let capacity = usize::try_from(size)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::OutOfMemory, "Ciphertext size overflow"))?;
+    let mut bytes = allocate_plaintext(capacity)?;
     file.read_exact(bytes.0.get_mut())?;
     let mut extra = [0; 1];
     ensure!(
@@ -426,7 +428,7 @@ fn decrypt_with_context(
     );
     let key_id = std::ffi::CString::new(metadata.key_id.as_str())?;
     let aad_c = std::ffi::CString::new(aad.as_slice())?;
-    let mut key = SecretKey([0; 32]);
+    let mut secret = SecretKey([0; 32]);
     let mut written = 0;
     // No configuration/provider mutex is held here; update serialization is
     // still held. Reentrant native preparation freezes BASE through the
@@ -440,8 +442,8 @@ fn decrypt_with_context(
                 key_id.as_ptr(),
                 aad_c.as_ptr(),
                 context.as_ptr(),
-                key.0.as_mut_ptr(),
-                key.0.len(),
+                secret.0.as_mut_ptr(),
+                secret.0.len(),
                 &mut written,
             )
         }
@@ -458,18 +460,19 @@ fn decrypt_with_context(
             provider(
                 key_id.as_ptr(),
                 aad_c.as_ptr(),
-                key.0.as_mut_ptr(),
-                key.0.len(),
+                secret.0.as_mut_ptr(),
+                secret.0.len(),
                 &mut written,
             )
         }
     };
     crate::admission::grant()?;
-    if !found || written != key.0.len() {
+    if !found || written != secret.0.len() {
         return Err(KeyResolutionFailed.into());
     }
-    let key = aead::UnboundKey::new(&aead::AES_256_GCM, &key.0)
+    let key = aead::UnboundKey::new(&aead::AES_256_GCM, &secret.0)
         .map_err(|_| anyhow::anyhow!("Invalid patch decryption key"))?;
+    drop(secret);
     let key = aead::LessSafeKey::new(key);
     let decrypted_size = key
         .open_in_place(

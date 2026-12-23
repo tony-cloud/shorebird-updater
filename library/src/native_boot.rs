@@ -674,6 +674,7 @@ pub(crate) fn resolve_interpreter_key_v3(
     key_id: &str,
     output: &mut [u8; 32],
 ) -> Result<()> {
+    crate::encrypted_patch::wipe(output);
     let config = config::with_config(|config| Ok(config.clone()))?;
     let staged = |source: &&Selection| {
         source.id == token && source.v3_staged && source.path.is_some() && source.patch.is_some()
@@ -725,6 +726,7 @@ pub(crate) fn resolve_interpreter_key_v3(
         })
     })();
     if result.is_err() {
+        crate::encrypted_patch::wipe(output);
         let mut selection = SELECTION.lock().expect("Native selection lock poisoned");
         if let Some(source) = selection.as_mut().filter(|s| s.id == token) {
             source.v3_staged = false;
@@ -861,7 +863,7 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
                             "Installed ciphertext size mismatch"
                         );
                         ensure!(
-                            *size <= config.native_options.max_image_bytes,
+                            *size > 0 && *size <= config.native_options.max_image_bytes,
                             native_cache::ResourceLimit
                         );
                         if config.native_options.capability == 2 {
@@ -872,8 +874,13 @@ pub(crate) fn prepare() -> Result<OwnedSource> {
                             (native_cache::NativeImage::Memory(memory), count)
                         } else {
                             let file = native_cache::create_source()?;
-                            let (mut file, count) = native_cache::reconstruct(
-                                &config, &patch, &client_id, &path, file,
+                            let (mut file, count) = native_cache::reconstruct_bounded(
+                                &config,
+                                &patch,
+                                &client_id,
+                                &path,
+                                Some(*size),
+                                file,
                             )?;
                             ensure!(count == *size, crate::UpdateError::CorruptPatch);
                             native_cache::seal_and_verify(&mut file, &patch, count, &config)?;
@@ -1550,6 +1557,26 @@ mod tests {
         std::fs::remove_file(tmp.path().join("patches")).unwrap();
         initialize(app(&tmp), callbacks, yaml, options).unwrap();
         assert!(config::with_config(|_| Ok(())).is_ok());
+        crate::testing_reset_config();
+    }
+
+    #[test]
+    #[serial]
+    fn resolve_interpreter_key_v3_wipes_output_buffer_on_error() {
+        crate::testing_reset_config();
+        let tmp = TempDir::new().unwrap();
+        let callbacks = crate::c_api::engine::FileCallbacks::new();
+        initialize(
+            app(&tmp),
+            callbacks,
+            "app_id: test".into(),
+            NativeOptions::default(),
+        )
+        .unwrap();
+        let mut output = [0xAAu8; 32];
+        let digest = [0x11u8; 32];
+        assert!(resolve_interpreter_key_v3(999, &digest, "key-1", &mut output).is_err());
+        assert_eq!(output, [0u8; 32]);
         crate::testing_reset_config();
     }
 }
