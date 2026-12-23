@@ -492,7 +492,7 @@ mod tests {
     const CLIENT: &str = "fixture installation A";
     fn input(name: &str) -> Vec<u8> {
         std::fs::read(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
+            crate::test_manifest_dir()
                 .join("testdata/selection-v3")
                 .join(name),
         )

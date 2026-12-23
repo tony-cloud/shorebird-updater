@@ -18,7 +18,7 @@ use std::{
 };
 
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/first-party-tls")
+    crate::test_manifest_dir().join("testdata/first-party-tls")
 }
 
 fn fixture(path: &Value) -> Vec<u8> {
@@ -249,7 +249,7 @@ fn installed_control_uses_only_the_admitted_ca_and_refuses_redirects() -> Result
         "app_id": "11111111-1111-4111-8111-111111111111",
         "release_version": "test",
     });
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/selection-v3");
+    let directory = crate::test_manifest_dir().join("testdata/selection-v3");
     let trust: Value = serde_json::from_slice(&fs::read(
         directory.join("trust/current-generation-1.json"),
     )?)?;

@@ -391,7 +391,7 @@ mod tests {
 
     fn cert_bytes(name: &str) -> Vec<u8> {
         fs::read(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
+            crate::test_manifest_dir()
                 .join("testdata/first-party-tls/certificates")
                 .join(name),
         )

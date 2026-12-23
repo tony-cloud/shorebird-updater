@@ -41,7 +41,7 @@ pub(super) fn before_install_publication() -> Result<()> {
 
 fn bytes(path: &str) -> Vec<u8> {
     fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
+        crate::test_manifest_dir()
             .join("testdata/selection-v3")
             .join(path),
     )

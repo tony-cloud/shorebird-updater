@@ -710,7 +710,7 @@ mod tests {
     }
 
     fn fixture(name: &str) -> Value {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let path = crate::test_manifest_dir()
             .join("testdata/selection-v3")
             .join(name);
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()

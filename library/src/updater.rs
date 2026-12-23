@@ -3943,11 +3943,18 @@ patch_verification: bogus_mode
             Failed to write to file '/var/mobile/Containers/Data/Application/ABCD-1234/Library/Caches/downloads/1': full; \
             Path: \"/private/var/containers/Bundle/Application/EF56-7890/Runner.app/Frameworks/App.framework/App\"";
         let relative = super::relativize_paths(msg, &config);
+        let expected_app = if cfg!(target_os = "android") {
+            "Path: \"<app>\""
+        } else {
+            "Path: \"<app>/App\""
+        };
         assert_eq!(
             relative,
-            "Failed to read file '<storage>/patches/1/dlc.vmcode': denied; \
+            format!(
+                "Failed to read file '<storage>/patches/1/dlc.vmcode': denied; \
             Failed to write to file '<code_cache>/downloads/1': full; \
-            Path: \"<app>/App\""
+            {expected_app}"
+            )
         );
         assert!(!relative.contains("ABCD-1234"));
         assert!(!relative.contains("EF56-7890"));

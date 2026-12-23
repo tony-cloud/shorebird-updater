@@ -838,7 +838,12 @@ pub(crate) mod tests {
     /// The in-memory measurement of the running test binary equals the
     /// file-based measurement of the same file: the runtime rule and the
     /// build-time rule agree on a real, loader-mapped module.
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
     #[test]
     fn running_module_measurement_equals_its_file_measurement() {
         let running = measure_running_module().unwrap();

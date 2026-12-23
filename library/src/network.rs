@@ -1943,7 +1943,7 @@ mod tests {
             let previous = crate::time::unix_timestamp();
             mock_instant::global::MockClock::set_system_time(Duration::from_secs(1893456000));
 
-            let cert_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            let cert_dir = crate::test_manifest_dir()
                 .join("testdata/first-party-tls/certificates");
             let ca_der = std::fs::read(cert_dir.join("update-ca.der")).unwrap();
             let leaf_pem = std::fs::read(cert_dir.join("ip-leaf.pem")).unwrap();

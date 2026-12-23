@@ -3,7 +3,7 @@ use std::path::Path;
 
 fn data(name: &Value) -> Vec<u8> {
     std::fs::read(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
+        crate::test_manifest_dir()
             .join("testdata/selection-v3")
             .join(name.as_str().expect("fixture path")),
     )

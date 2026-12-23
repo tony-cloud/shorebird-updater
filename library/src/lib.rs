@@ -65,3 +65,10 @@ mod security_inputs;
 pub mod selection_v2;
 
 pub(crate) mod selection_v3;
+
+#[cfg(test)]
+pub(crate) fn test_manifest_dir() -> std::path::PathBuf {
+    std::env::var_os("SHOREBIRD_UPDATER_MANIFEST_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+}

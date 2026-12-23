@@ -1395,7 +1395,7 @@ pub(crate) mod tests {
             valid: bool,
         }
 
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let fixture = crate::test_manifest_dir()
             .join("../../testdata/p3_deployment_trust.json");
         let bytes = match std::fs::read(fixture) {
             Ok(bytes) => bytes,
