@@ -22,7 +22,7 @@
 use crate::integrity::IntegrityFailure;
 use crate::security_inputs::{is_sha256_id, DEVELOPMENT_ROOT_PUBLIC_KEYS};
 use base64::Engine;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const ROOT_SCHEMA: &str = "open-shorebird.release-root";
@@ -56,58 +56,53 @@ struct EnvelopeSignature {
     signature: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct KeyEntry {
     key_id: String,
     public_key: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RootDocument {
-    schema: String,
     contract_version: u32,
-    version: u64,
-    threshold: usize,
-    keys: Vec<KeyEntry>,
-    #[allow(dead_code)]
     expires_at: String,
+    keys: Vec<KeyEntry>,
+    schema: String,
+    threshold: usize,
+    version: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DelegatedKey {
     key_id: String,
-    public_key: String,
-    #[allow(dead_code)]
-    not_before: String,
-    #[allow(dead_code)]
     not_after: String,
+    not_before: String,
+    public_key: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Roles {
-    #[serde(rename = "build-manifest")]
-    build_manifest: Vec<DelegatedKey>,
     #[serde(rename = "artifact-catalog")]
     artifact_catalog: Vec<DelegatedKey>,
+    #[serde(rename = "build-manifest")]
+    build_manifest: Vec<DelegatedKey>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DelegationsDocument {
-    schema: String,
     contract_version: u32,
-    version: u64,
-    root_version: u64,
-    #[allow(dead_code)]
-    issued_at: String,
-    #[allow(dead_code)]
     expires_at: String,
-    roles: Roles,
+    issued_at: String,
     revoked_key_ids: Vec<String>,
+    roles: Roles,
+    root_version: u64,
+    schema: String,
+    version: u64,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +193,9 @@ fn parse_keys<'a>(
 ) -> Result<Vec<Key>, IntegrityFailure> {
     let mut keys: Vec<Key> = Vec::new();
     for (id, public) in entries {
+        if keys.len() >= MAX_KEYS {
+            return Err(malformed(what));
+        }
         let raw = decode_b64(public, what)?;
         if !valid_point(&raw) || !is_sha256_id(id) || key_id(&raw) != id {
             return Err(malformed(what));
@@ -210,15 +208,15 @@ fn parse_keys<'a>(
             raw,
         });
     }
-    if keys.len() > MAX_KEYS {
-        return Err(malformed(what));
-    }
     Ok(keys)
 }
 
 fn parse_root(payload: &[u8]) -> Result<Root, IntegrityFailure> {
     let document: RootDocument =
         serde_json::from_slice(payload).map_err(|_| malformed("release root"))?;
+    if serde_json::to_vec(&document).ok().as_deref() != Some(payload) {
+        return Err(malformed("release root canonical JSON"));
+    }
     if document.schema != ROOT_SCHEMA || document.contract_version != CONTRACT_VERSION {
         return Err(malformed("release root schema"));
     }
@@ -342,15 +340,35 @@ pub(crate) fn verify_bundle_history(
     check_root(&root)?;
     let mut root_key_ids: Vec<String> = root.keys.iter().map(|key| key.id.clone()).collect();
     let mut root_history = vec![(root.version, Sha256::digest(pinned_root).into())];
+    let pinned_version = root.version;
+    let mut seen_anchor = false;
+    let mut last_pre_pin_version: u64 = 0;
     for (index, envelope) in bundle.root_chain.iter().enumerate() {
         let (payload, signatures) = open(envelope, "root chain")?;
         let next = parse_root(&payload)?;
         check_root(&next)?;
-        if !strict_history && next.version <= root.version {
-            continue;
-        }
 
-        if index == 0 && payload == pinned_root {
+        if !strict_history {
+            if root.version == pinned_version && !seen_anchor && next.version < pinned_version {
+                if next.version <= last_pre_pin_version {
+                    return Err(IntegrityFailure::TrustUnverified("root chain gap"));
+                }
+                last_pre_pin_version = next.version;
+                continue;
+            }
+            if root.version == pinned_version && !seen_anchor && next.version == pinned_version {
+                if payload != pinned_root {
+                    return Err(IntegrityFailure::TrustUnverified("root chain fork"));
+                }
+                if count_valid(ROOT_SIGNATURE_DOMAIN, &payload, &signatures, &root.keys)
+                    < root.threshold
+                {
+                    return Err(IntegrityFailure::TrustUnverified("root anchor signature"));
+                }
+                seen_anchor = true;
+                continue;
+            }
+        } else if index == 0 && payload == pinned_root {
             if count_valid(ROOT_SIGNATURE_DOMAIN, &payload, &signatures, &root.keys)
                 < root.threshold
             {
@@ -379,6 +397,9 @@ pub(crate) fn verify_bundle_history(
     let (payload, signatures) = open(&bundle.delegations, "delegations")?;
     let delegations: DelegationsDocument =
         serde_json::from_slice(&payload).map_err(|_| malformed("delegations"))?;
+    if serde_json::to_vec(&delegations).ok().as_deref() != Some(payload.as_slice()) {
+        return Err(malformed("delegations canonical JSON"));
+    }
     if delegations.schema != DELEGATIONS_SCHEMA
         || delegations.contract_version != CONTRACT_VERSION
         || delegations.version == 0
@@ -413,6 +434,9 @@ pub(crate) fn verify_bundle_history(
     };
     let build_manifest = role_keys(&delegations.roles.build_manifest)?;
     let artifact_catalog = role_keys(&delegations.roles.artifact_catalog)?;
+    if build_manifest.len() + artifact_catalog.len() > MAX_KEYS {
+        return Err(malformed("delegated keys"));
+    }
     // Role separation: no key in two roles, no root key in a role, no
     // revoked key delegated. The signing tools refuse to produce such a
     // document; a device refuses to rely on one.
@@ -430,10 +454,11 @@ pub(crate) fn verify_bundle_history(
     {
         return Err(malformed("role separation"));
     }
+    let mut seen_revoked = std::collections::BTreeSet::new();
     if !delegations
         .revoked_key_ids
         .iter()
-        .all(|id| is_sha256_id(id))
+        .all(|id| is_sha256_id(id) && seen_revoked.insert(id.as_str()))
     {
         return Err(malformed("revoked key IDs"));
     }
@@ -903,10 +928,24 @@ pub(crate) mod tests {
                 IntegrityFailure::TrustMalformed("compiled release root".into())
             );
         }
-        // Under another root, the bundle does not verify.
+        // Under another root, the bundle does not verify: a conflicting
+        // root_chain anchor fails immediately as a same-version fork, and a
+        // bundle with an empty root_chain fails on the delegations signature.
         let other = root_payload(1, 1, &[STRANGER_SEED]);
         assert_eq!(
             verify_bundle(other.as_bytes(), 1, good.as_bytes(), false).unwrap_err(),
+            IntegrityFailure::TrustUnverified("root chain fork")
+        );
+        let no_chain = trust_bundle(
+            &[],
+            &envelope(
+                DELEGATIONS_SIGNATURE_DOMAIN,
+                &default_delegations(),
+                &[ROOT_SEED],
+            ),
+        );
+        assert_eq!(
+            verify_bundle(other.as_bytes(), 1, no_chain.as_bytes(), false).unwrap_err(),
             IntegrityFailure::TrustUnverified("delegations signature")
         );
     }
@@ -943,4 +982,533 @@ pub(crate) mod tests {
     pub const PYTHON_DELEGATIONS_SHA256: &str =
         "79a604ff91d68aadcbd12c4fa4a3e42c5dce2b4d9ce71a1ef22dc3977cb994df";
     pub const PYTHON_BUNDLE: &str = include_str!("../testdata/release-trust.DEVELOPMENT-ONLY.json");
+
+    /// Deterministic SplitMix64 PRNG for reproducible boundary fuzzing.
+    struct SplitMix64(u64);
+
+    impl SplitMix64 {
+        fn new(seed: u64) -> Self {
+            Self(seed)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn next_usize(&mut self, bound: usize) -> usize {
+            (self.next_u64() as usize) % bound
+        }
+
+        fn random_bytes(&mut self, max_len: usize) -> Vec<u8> {
+            let len = self.next_usize(max_len + 1);
+            (0..len).map(|_| (self.next_u64() & 0xff) as u8).collect()
+        }
+    }
+
+    fn distinct_seed(n: u8) -> [u8; 32] {
+        let mut s = [0x42; 32];
+        s[0] = n;
+        s[31] = n.wrapping_mul(7).wrapping_add(3);
+        s
+    }
+
+    #[test]
+    fn boundary_size_chain_key_limits_and_duplicates_are_refused() {
+        let pin = default_root();
+
+        // 1. Oversized (>32 KiB) bundle, both raw and syntactically valid JSON.
+        let valid_base = default_bundle();
+        let padded = format!("{}{}", " ".repeat(MAX_BUNDLE_BYTES + 1 - valid_base.len()), valid_base);
+        assert!(padded.len() > MAX_BUNDLE_BYTES);
+        for oversized in [vec![b'{'; MAX_BUNDLE_BYTES + 1], padded.into_bytes()] {
+            assert_eq!(
+                verify_bundle(pin.as_bytes(), 1, &oversized, false).unwrap_err(),
+                IntegrityFailure::TrustMalformed("release trust size".into())
+            );
+            assert_eq!(
+                verify_bundle_history(pin.as_bytes(), 1, &oversized, false, true).unwrap_err(),
+                IntegrityFailure::TrustMalformed("release trust size".into())
+            );
+        }
+
+        // 2. >16 chain entries (17 entries).
+        let anchor_env = envelope(ROOT_SIGNATURE_DOMAIN, &pin, &[ROOT_SEED]);
+        let long_chain: Vec<String> = (0..=MAX_ROOT_CHAIN).map(|_| anchor_env.clone()).collect();
+        let over_chain_bundle = trust_bundle(
+            &long_chain,
+            &envelope(DELEGATIONS_SIGNATURE_DOMAIN, &default_delegations(), &[ROOT_SEED]),
+        );
+        assert!(over_chain_bundle.len() <= MAX_BUNDLE_BYTES);
+        for strict in [false, true] {
+            assert_eq!(
+                verify_bundle_history(pin.as_bytes(), 1, over_chain_bundle.as_bytes(), false, strict)
+                    .unwrap_err(),
+                IntegrityFailure::TrustMalformed("root chain length".into())
+            );
+        }
+
+        // 3. >32 keys in a root document (33 keys).
+        let seeds_33: Vec<[u8; 32]> = (0..33u8).map(distinct_seed).collect();
+        let big_root = root_payload(1, 1, &seeds_33);
+        assert_eq!(
+            verify_bundle(big_root.as_bytes(), 1, default_bundle().as_bytes(), false).unwrap_err(),
+            IntegrityFailure::TrustMalformed("compiled release root".into())
+        );
+        let big_v2 = root_payload(2, 1, &seeds_33);
+        let big_v2_bundle = trust_bundle(
+            &[envelope(ROOT_SIGNATURE_DOMAIN, &big_v2, &[ROOT_SEED, seeds_33[0]])],
+            &envelope(
+                DELEGATIONS_SIGNATURE_DOMAIN,
+                &delegations_payload(1, 2, &[MANIFEST_SEED], &[], &[]),
+                &[seeds_33[0]],
+            ),
+        );
+        assert_eq!(
+            verify(&big_v2_bundle).unwrap_err(),
+            IntegrityFailure::TrustMalformed("release root keys".into())
+        );
+
+        // 4. >32 delegated keys in one role (33 keys) AND >32 combined across both roles (17 + 16).
+        let over_single_role = delegations_payload(1, 1, &seeds_33, &[], &[]);
+        let over_combined_roles =
+            delegations_payload(1, 1, &seeds_33[..17], &seeds_33[17..33], &[]);
+        for del in [over_single_role, over_combined_roles] {
+            let bundle = trust_bundle(
+                &[],
+                &envelope(DELEGATIONS_SIGNATURE_DOMAIN, &del, &[ROOT_SEED]),
+            );
+            assert!(bundle.len() <= MAX_BUNDLE_BYTES);
+            assert_eq!(
+                verify(&bundle).unwrap_err(),
+                IntegrityFailure::TrustMalformed("delegated keys".into())
+            );
+        }
+
+        // 5. Duplicate JSON keys inside root payload, delegations payload, envelope, and bundle.
+        let dup_root = pin.replace("\"version\":1", "\"version\":1,\"version\":1");
+        let dup_del = default_delegations().replace("\"version\":1", "\"version\":1,\"version\":1");
+        let dup_roles = default_delegations().replace(
+            "\"roles\":{",
+            "\"roles\":{\"artifact-catalog\":[],",
+        );
+        let dup_env = envelope(DELEGATIONS_SIGNATURE_DOMAIN, &default_delegations(), &[ROOT_SEED])
+            .replace("\"payload\":", "\"payload\":\"\",\"payload\":");
+        for bad_bundle in [
+            trust_bundle(
+                &[envelope(ROOT_SIGNATURE_DOMAIN, &dup_root, &[ROOT_SEED])],
+                &envelope(DELEGATIONS_SIGNATURE_DOMAIN, &default_delegations(), &[ROOT_SEED]),
+            ),
+            trust_bundle(
+                &[],
+                &envelope(DELEGATIONS_SIGNATURE_DOMAIN, &dup_del, &[ROOT_SEED]),
+            ),
+            trust_bundle(
+                &[],
+                &envelope(DELEGATIONS_SIGNATURE_DOMAIN, &dup_roles, &[ROOT_SEED]),
+            ),
+            trust_bundle(&[], &dup_env),
+        ] {
+            assert!(
+                matches!(verify(&bad_bundle), Err(IntegrityFailure::TrustMalformed(_))),
+                "expected TrustMalformed for duplicate key bundle"
+            );
+        }
+
+        // 6. Duplicate revoked_key_ids rejected.
+        let dup_revoked = delegations_payload(
+            1,
+            1,
+            &[MANIFEST_SEED],
+            &[CATALOG_SEED],
+            &[id(&STRANGER_SEED), id(&STRANGER_SEED)],
+        );
+        let dup_revoked_bundle = trust_bundle(
+            &[],
+            &envelope(DELEGATIONS_SIGNATURE_DOMAIN, &dup_revoked, &[ROOT_SEED]),
+        );
+        assert_eq!(
+            verify(&dup_revoked_bundle).unwrap_err(),
+            IntegrityFailure::TrustMalformed("revoked key IDs".into())
+        );
+    }
+
+    #[test]
+    fn non_canonical_base64_and_json_are_refused() {
+        // Non-canonical base64: stripped padding, non-zero trailing pad bits, whitespace, url-safe.
+        let good_del_env =
+            envelope(DELEGATIONS_SIGNATURE_DOMAIN, &default_delegations(), &[ROOT_SEED]);
+        let good_b64 = b64(default_delegations().as_bytes());
+        let unpadded = good_b64.trim_end_matches('=').to_string();
+        assert_ne!(unpadded, good_b64, "fixture base64 should have padding");
+        // Flip an unused trailing bit in a 1-byte padded base64 ("AA==" vs "AB==").
+        let non_canonical_pad_bits = good_del_env.replace(&good_b64, "AB==");
+        let with_whitespace = good_del_env.replace(&good_b64, &format!(" {good_b64}"));
+        let with_unpadded = good_del_env.replace(&good_b64, &unpadded);
+        let url_safe = good_del_env.replace('+', "-").replace('/', "_");
+        for bad_env in [non_canonical_pad_bits, with_whitespace, with_unpadded] {
+            let bundle = trust_bundle(&[], &bad_env);
+            assert!(
+                matches!(verify(&bundle), Err(IntegrityFailure::TrustMalformed(_))),
+                "expected TrustMalformed for non-canonical base64"
+            );
+        }
+        if url_safe != good_del_env {
+            let bundle = trust_bundle(&[], &url_safe);
+            assert!(matches!(
+                verify(&bundle),
+                Err(IntegrityFailure::TrustMalformed(_))
+            ));
+        }
+
+        // Non-canonical JSON inside signed payloads: extra whitespace or unsorted keys.
+        let ws_del = default_delegations().replace(":", ": ");
+        let unsorted_del = format!(
+            "{{\"version\":1,\"schema\":\"{DELEGATIONS_SCHEMA}\",\"root_version\":1,\
+             \"roles\":{{\"build-manifest\":[{}],\"artifact-catalog\":[]}},\
+             \"revoked_key_ids\":[],\"issued_at\":\"2026-11-01T00:00:00Z\",\
+             \"expires_at\":\"2036-11-01T00:00:00Z\",\"contract_version\":2}}",
+            delegated_json(&MANIFEST_SEED)
+        );
+        for non_canon_del in [ws_del, unsorted_del] {
+            let bundle = trust_bundle(
+                &[],
+                &envelope(DELEGATIONS_SIGNATURE_DOMAIN, &non_canon_del, &[ROOT_SEED]),
+            );
+            assert_eq!(
+                verify(&bundle).unwrap_err(),
+                IntegrityFailure::TrustMalformed("delegations canonical JSON".into())
+            );
+        }
+
+        // Non-canonical JSON in pinned root and rotated root payload.
+        let ws_root = default_root().replace(":", ": ");
+        assert_eq!(
+            verify_bundle(ws_root.as_bytes(), 1, default_bundle().as_bytes(), false).unwrap_err(),
+            IntegrityFailure::TrustMalformed("compiled release root".into())
+        );
+        let ws_v2 = root_payload(2, 1, &[NEXT_ROOT_SEED]).replace(":", ": ");
+        let ws_v2_bundle = trust_bundle(
+            &[envelope(ROOT_SIGNATURE_DOMAIN, &ws_v2, &[ROOT_SEED, NEXT_ROOT_SEED])],
+            &envelope(
+                DELEGATIONS_SIGNATURE_DOMAIN,
+                &delegations_payload(1, 2, &[MANIFEST_SEED], &[], &[]),
+                &[NEXT_ROOT_SEED],
+            ),
+        );
+        assert_eq!(
+            verify(&ws_v2_bundle).unwrap_err(),
+            IntegrityFailure::TrustMalformed("release root canonical JSON".into())
+        );
+    }
+
+    #[test]
+    fn version_gaps_same_version_forks_role_overlap_and_dev_key_injection_are_refused() {
+        let pin_v1 = default_root();
+        let v2_valid = root_payload(2, 1, &[NEXT_ROOT_SEED]);
+        let v2_fork = root_payload(2, 1, &[STRANGER_SEED]);
+        let v1_fork = root_payload(1, 1, &[STRANGER_SEED]);
+        let del_v1 = envelope(DELEGATIONS_SIGNATURE_DOMAIN, &default_delegations(), &[ROOT_SEED]);
+        let del_v2 = envelope(
+            DELEGATIONS_SIGNATURE_DOMAIN,
+            &delegations_payload(1, 2, &[MANIFEST_SEED], &[CATALOG_SEED], &[]),
+            &[NEXT_ROOT_SEED],
+        );
+
+        // Same-version fork at pinned version v1, repeated anchor, unsigned anchor,
+        // same-version fork after advancing to v2, and out-of-order chain after v2.
+        let v1_anchor_ok = envelope(ROOT_SIGNATURE_DOMAIN, &pin_v1, &[ROOT_SEED]);
+        let v1_anchor_bad_sig = envelope(ROOT_SIGNATURE_DOMAIN, &pin_v1, &[STRANGER_SEED]);
+        let v1_fork_env = envelope(ROOT_SIGNATURE_DOMAIN, &v1_fork, &[STRANGER_SEED]);
+        let v2_valid_env = envelope(
+            ROOT_SIGNATURE_DOMAIN,
+            &v2_valid,
+            &[ROOT_SEED, NEXT_ROOT_SEED],
+        );
+        let v2_fork_env = envelope(
+            ROOT_SIGNATURE_DOMAIN,
+            &v2_fork,
+            &[ROOT_SEED, STRANGER_SEED],
+        );
+
+        for (label, bundle) in [
+            ("fork at pinned v1", trust_bundle(&[v1_fork_env], &del_v1)),
+            ("bad anchor sig at v1", trust_bundle(&[v1_anchor_bad_sig], &del_v1)),
+            (
+                "repeated v1 anchor",
+                trust_bundle(&[v1_anchor_ok.clone(), v1_anchor_ok.clone()], &del_v1),
+            ),
+            (
+                "same-version fork at v2",
+                trust_bundle(&[v2_valid_env.clone(), v2_fork_env], &del_v2),
+            ),
+            (
+                "out-of-order v2 then v1",
+                trust_bundle(&[v2_valid_env.clone(), v1_anchor_ok.clone()], &del_v2),
+            ),
+            (
+                "version gap v1 -> v3",
+                trust_bundle(
+                    &[envelope(
+                        ROOT_SIGNATURE_DOMAIN,
+                        &root_payload(3, 1, &[NEXT_ROOT_SEED]),
+                        &[ROOT_SEED, NEXT_ROOT_SEED],
+                    )],
+                    &envelope(
+                        DELEGATIONS_SIGNATURE_DOMAIN,
+                        &delegations_payload(1, 3, &[MANIFEST_SEED], &[], &[]),
+                        &[NEXT_ROOT_SEED],
+                    ),
+                ),
+            ),
+        ] {
+            for strict in [false, true] {
+                assert!(
+                    matches!(
+                        verify_bundle_history(pin_v1.as_bytes(), 1, bundle.as_bytes(), false, strict),
+                        Err(IntegrityFailure::TrustUnverified(_))
+                    ),
+                    "expected TrustUnverified for {label} (strict={strict})"
+                );
+            }
+        }
+
+        // Pre-pin fork under pin v2 ([v1_a, v1_b, v2_pin]) must also be refused.
+        let v1_other = root_payload(1, 1, &[distinct_seed(55)]);
+        let pre_pin_fork = trust_bundle(
+            &[
+                v1_anchor_ok,
+                envelope(ROOT_SIGNATURE_DOMAIN, &v1_other, &[distinct_seed(55)]),
+                v2_valid_env,
+            ],
+            &del_v2,
+        );
+        for strict in [false, true] {
+            assert!(
+                verify_bundle_history(v2_valid.as_bytes(), 1, pre_pin_fork.as_bytes(), false, strict)
+                    .is_err(),
+                "expected pre-pin fork rejection (strict={strict})"
+            );
+        }
+
+        // Version overflow at u64::MAX must never panic and must fail closed.
+        let max_pin = root_payload(u64::MAX, 1, &[ROOT_SEED]);
+        let max_bundle = trust_bundle(
+            &[envelope(
+                ROOT_SIGNATURE_DOMAIN,
+                &root_payload(u64::MAX, 1, &[NEXT_ROOT_SEED]),
+                &[ROOT_SEED, NEXT_ROOT_SEED],
+            )],
+            &envelope(
+                DELEGATIONS_SIGNATURE_DOMAIN,
+                &delegations_payload(1, u64::MAX, &[MANIFEST_SEED], &[], &[]),
+                &[ROOT_SEED],
+            ),
+        );
+        for strict in [false, true] {
+            assert!(verify_bundle_history(
+                max_pin.as_bytes(),
+                1,
+                max_bundle.as_bytes(),
+                false,
+                strict
+            )
+            .is_err());
+        }
+
+        // Historical root key reused as a delegated role key under strict_history = true.
+        let hist_overlap_del = delegations_payload(1, 2, &[ROOT_SEED], &[CATALOG_SEED], &[]);
+        let hist_overlap_bundle = trust_bundle(
+            &[envelope(
+                ROOT_SIGNATURE_DOMAIN,
+                &v2_valid,
+                &[ROOT_SEED, NEXT_ROOT_SEED],
+            )],
+            &envelope(DELEGATIONS_SIGNATURE_DOMAIN, &hist_overlap_del, &[NEXT_ROOT_SEED]),
+        );
+        assert_eq!(
+            verify_bundle_history(pin_v1.as_bytes(), 1, hist_overlap_bundle.as_bytes(), false, true)
+                .unwrap_err(),
+            IntegrityFailure::TrustMalformed("role separation".into())
+        );
+
+        // Intermediate development-root key injection: prod v1 -> dev v2 -> prod v3.
+        let dev_seed: [u8; 32] = [1; 32];
+        assert!(DEVELOPMENT_ROOT_PUBLIC_KEYS.contains(&b64(&public(&dev_seed)).as_str()));
+        let v2_dev = root_payload(2, 1, &[dev_seed]);
+        let v3_prod = root_payload(3, 1, &[NEXT_ROOT_SEED]);
+        let dev_chain = vec![
+            envelope(ROOT_SIGNATURE_DOMAIN, &v2_dev, &[ROOT_SEED, dev_seed]),
+            envelope(ROOT_SIGNATURE_DOMAIN, &v3_prod, &[dev_seed, NEXT_ROOT_SEED]),
+        ];
+        let del_v3 = envelope(
+            DELEGATIONS_SIGNATURE_DOMAIN,
+            &delegations_payload(1, 3, &[MANIFEST_SEED], &[CATALOG_SEED], &[]),
+            &[NEXT_ROOT_SEED],
+        );
+        let dev_injected_bundle = trust_bundle(&dev_chain, &del_v3);
+        for strict in [false, true] {
+            assert_eq!(
+                verify_bundle_history(
+                    pin_v1.as_bytes(),
+                    1,
+                    dev_injected_bundle.as_bytes(),
+                    false,
+                    strict
+                )
+                .unwrap_err(),
+                IntegrityFailure::TrustDevelopment,
+                "intermediate dev root key must be rejected in production (strict={strict})"
+            );
+            // Sanity check: the chain itself is cryptographically valid when allow_development=true.
+            assert!(verify_bundle_history(
+                pin_v1.as_bytes(),
+                1,
+                dev_injected_bundle.as_bytes(),
+                true,
+                strict
+            )
+            .is_ok());
+        }
+
+        // Pre-pin dev key injection (dev v1 skipped under prod pin v2) must also be rejected.
+        let pre_pin_dev_bundle = trust_bundle(
+            &[envelope(
+                ROOT_SIGNATURE_DOMAIN,
+                &root_payload(1, 1, &[dev_seed]),
+                &[dev_seed],
+            )],
+            &del_v2,
+        );
+        assert_eq!(
+            verify_bundle(v2_valid.as_bytes(), 1, pre_pin_dev_bundle.as_bytes(), false)
+                .unwrap_err(),
+            IntegrityFailure::TrustDevelopment
+        );
+    }
+
+    #[test]
+    fn splitmix64_fuzz_release_trust_bundles_fail_closed_without_panicking() {
+        let mut rng = SplitMix64::new(0x5B04_EB1D_F022_0001);
+        let pin = default_root();
+        let valid_bundle = default_bundle().into_bytes();
+        let valid_python = PYTHON_BUNDLE.as_bytes();
+        let valid_rotated = trust_bundle(
+            &[
+                envelope(ROOT_SIGNATURE_DOMAIN, &pin, &[ROOT_SEED]),
+                envelope(
+                    ROOT_SIGNATURE_DOMAIN,
+                    &root_payload(2, 1, &[NEXT_ROOT_SEED]),
+                    &[ROOT_SEED, NEXT_ROOT_SEED],
+                ),
+            ],
+            &envelope(
+                DELEGATIONS_SIGNATURE_DOMAIN,
+                &delegations_payload(2, 2, &[MANIFEST_SEED], &[CATALOG_SEED], &[id(&STRANGER_SEED)]),
+                &[NEXT_ROOT_SEED],
+            ),
+        )
+        .into_bytes();
+        let corpus: [&[u8]; 3] = [&valid_bundle, valid_python, &valid_rotated];
+
+        // 600 deterministic adversarial cases: truncations, bit-flips, splices,
+        // byte insertions/deletions, random JSON-like slices, and raw random bytes.
+        let mut tested = 0usize;
+        for i in 0..600usize {
+            let base = corpus[i % corpus.len()];
+            let mutated: Vec<u8> = match i % 6 {
+                0 => {
+                    // Truncation at a non-full offset.
+                    let cut = rng.next_usize(base.len());
+                    base[..cut].to_vec()
+                }
+                1 => {
+                    // Single or multi-byte bit flip inside the bundle.
+                    let mut buf = base.to_vec();
+                    let flips = 1 + rng.next_usize(4);
+                    for _ in 0..flips {
+                        let pos = rng.next_usize(buf.len());
+                        let mask = 1u8 << rng.next_usize(8);
+                        buf[pos] ^= mask;
+                    }
+                    // Guarantee mutation changed bytes.
+                    if buf == base {
+                        buf[0] ^= 0x01;
+                    }
+                    buf
+                }
+                2 => {
+                    // Random splice / delete a slice out of the valid bundle.
+                    let start = rng.next_usize(base.len());
+                    let max_del = (base.len() - start).min(64).max(1);
+                    let del = 1 + rng.next_usize(max_del);
+                    let mut buf = Vec::with_capacity(base.len());
+                    buf.extend_from_slice(&base[..start]);
+                    if start + del < base.len() {
+                        buf.extend_from_slice(&base[start + del..]);
+                    }
+                    buf
+                }
+                3 => {
+                    // Inject random/control/non-UTF8 bytes into the bundle.
+                    let pos = rng.next_usize(base.len() + 1);
+                    let extra = rng.random_bytes(32);
+                    let mut buf = Vec::with_capacity(base.len() + extra.len() + 1);
+                    buf.extend_from_slice(&base[..pos]);
+                    if extra.is_empty() {
+                        buf.push(0xff);
+                    } else {
+                        buf.extend_from_slice(&extra);
+                    }
+                    buf.extend_from_slice(&base[pos..]);
+                    buf
+                }
+                4 => {
+                    // Pure random byte inputs (0..1024 bytes).
+                    rng.random_bytes(1024)
+                }
+                _ => {
+                    // Random JSON-ish byte stream.
+                    let alphabet = b"{\"schema\":\"open-shorebird.release-trust\",\"contract_version\":2,\
+                        \"root_chain\":[],\"delegations\":{\"payload\":\"\",\"signatures\":[]},\
+                        \"key_id\":\"sha256:0\",\"signature\":\"==\"} \n\t\x00\xff";
+                    let len = rng.next_usize(512);
+                    (0..len)
+                        .map(|_| alphabet[rng.next_usize(alphabet.len())])
+                        .collect()
+                }
+            };
+
+            // Every adversarial input must fail closed without panicking under both modes.
+            assert!(
+                verify_bundle(pin.as_bytes(), 1, &mutated, false).is_err(),
+                "fuzz iteration {i} unexpectedly succeeded in verify_bundle"
+            );
+            assert!(
+                verify_bundle_history(pin.as_bytes(), 1, &mutated, false, true).is_err(),
+                "fuzz iteration {i} unexpectedly succeeded in verify_bundle_history"
+            );
+
+            // Also fuzz the pinned_root parser itself on every 4th iteration.
+            if i % 4 == 0 {
+                let bad_pin = if i % 8 == 0 {
+                    rng.random_bytes(512)
+                } else {
+                    let mut p = pin.as_bytes().to_vec();
+                    let pos = rng.next_usize(p.len());
+                    p[pos] ^= 0xff;
+                    p
+                };
+                assert!(
+                    verify_bundle(&bad_pin, 1, &valid_bundle, false).is_err(),
+                    "fuzz iteration {i} unexpectedly accepted corrupted pin"
+                );
+            }
+            tested += 1;
+        }
+        assert!(tested >= 500);
+    }
 }

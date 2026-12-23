@@ -9,6 +9,8 @@ pub(crate) mod service_tls;
 pub(crate) mod spki_pins;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod journal_recovery_tests;
 mod wire;
 
 use crate::{integrity::IntegrityFailure, release_trust as trust};

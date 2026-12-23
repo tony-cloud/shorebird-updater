@@ -24,10 +24,14 @@ thread_local! {
 }
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum WriteStage {
+pub(super) enum WriteStage {
     SyncFile,
     Replace,
     SyncDirectory,
+}
+#[cfg(test)]
+pub(super) fn set_write_fault_for_test(stage: Option<WriteStage>) {
+    WRITE_FAULT.with(|fault| fault.set(stage));
 }
 #[cfg(test)]
 fn inject_fault(stage: WriteStage) -> Result<()> {
@@ -508,12 +512,37 @@ impl Journal {
     pub fn lock_for_test(&self) -> Result<File> {
         self.lock_file()
     }
+    #[cfg(test)]
+    pub(super) const MAX_JOURNAL_BYTES: u64 = MAX_BYTES;
+    #[cfg(test)]
+    pub(super) fn data_path(&self) -> &Path {
+        &self.data
+    }
+    #[cfg(test)]
+    pub(super) fn directory_path(&self) -> &Path {
+        &self.directory
+    }
+    #[cfg(test)]
+    pub(super) fn read_for_test(&self) -> Result<Option<State>> {
+        self.read()
+    }
     fn read(&self) -> Result<Option<State>> {
-        let file = match File::open(&self.data) {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = match opts.open(&self.data) {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+        let metadata = file.metadata()?;
+        if metadata.is_file() && metadata.len() > MAX_BYTES {
+            return Ok(None);
+        }
         let mut bytes = Vec::new();
         file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_BYTES {
