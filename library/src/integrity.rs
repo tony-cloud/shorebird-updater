@@ -2056,6 +2056,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn diversified_gate_binds_spki_pins_in_signed_v3_config() {
+        let pin_a = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let pin_b = "sha256/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let pin_c = "sha256/AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let config = format!(
+            "{}selection_protocol: 3\nsecurity_development_exceptions: false\nupdate_service_spki_pins: {pin_a},{pin_b}\n",
+            diversified_config()
+        );
+        let manifest = v3_manifest(
+            &manifest_json(
+                &config,
+                &module_entry("linux", "x86_64", MEASUREMENT),
+                NO_IDENTITY,
+            ),
+            PROFILE_ID,
+        );
+        let signed = format!(
+            "{config}{MANIFEST_KEY}: {}\n",
+            token_with_prefix(TOKEN_PREFIX_V3, &SEED, &manifest, &trust::default_bundle())
+        );
+        assert_eq!(run_diversified(&signed), Ok(()));
+        // Replacing or removing an SPKI pin after signing MUST fail the integrity gate.
+        let tampered_pin = signed.replacen(pin_b, pin_c, 1);
+        assert_eq!(
+            run_diversified(&tampered_pin),
+            Err(IntegrityFailure::ConfigDigestMismatch)
+        );
+        let stripped_pins = signed.replacen(
+            &format!("update_service_spki_pins: {pin_a},{pin_b}\n"),
+            "",
+            1,
+        );
+        assert_eq!(
+            run_diversified(&stripped_pins),
+            Err(IntegrityFailure::ConfigDigestMismatch)
+        );
+    }
+
+    #[test]
     fn each_gate_accepts_only_its_own_token_version() {
         // A hardened gate refuses a v3 token, a diversified gate a v2 one.
         let v3 = diversified_text(&|m| m, TOKEN_PREFIX_V3);
