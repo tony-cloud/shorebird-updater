@@ -1,0 +1,7 @@
+* text=auto
+library/testdata/** -text
+*.yaml text eol=lf
+*.json text eol=lf
+*.pem text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
