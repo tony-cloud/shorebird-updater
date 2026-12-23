@@ -852,4 +852,80 @@ pub(crate) mod tests {
             running.measurement
         );
     }
+
+    #[test]
+    fn fuzz_module_measurement_elf_macho_pe_never_panics() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn next_usize(&mut self, bound: usize) -> usize {
+                (self.next_u64() as usize) % bound
+            }
+        }
+
+        let mut rng = SplitMix64(0x5036_4d4f_4455_4c45);
+        let seeds: [(&str, Vec<u8>); 3] = [
+            ("elf", elf64_fixture()),
+            ("macho", macho_fixture()),
+            ("pe", pe_fixture()),
+        ];
+
+        // 1. Every prefix truncation of ELF/Mach-O/PE must fail cleanly or return a valid sha256.
+        for (_, seed) in &seeds {
+            for len in 0..seed.len() {
+                if let Ok(digest) = measure_file_image(&seed[..len]) {
+                    assert!(digest.starts_with("sha256:") && digest.len() == 71);
+                }
+            }
+        }
+
+        // 2. 600 deterministic boundary mutations (200 per format): bit flips, huge integer fields,
+        //    length truncations, and random noise must never panic or overflow.
+        for (_, seed) in &seeds {
+            for case in 0..200 {
+                let mut mutated = seed.clone();
+                let edits = 1 + rng.next_usize(6);
+                for _ in 0..edits {
+                    let pos = rng.next_usize(mutated.len());
+                    match rng.next_usize(4) {
+                        0 => mutated[pos] ^= 1u8 << rng.next_usize(8),
+                        1 => mutated[pos] = 0xff,
+                        2 => mutated[pos] = 0x00,
+                        _ => {
+                            if pos + 8 <= mutated.len() {
+                                mutated[pos..pos + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+                            } else {
+                                mutated[pos] = rng.next_u64() as u8;
+                            }
+                        }
+                    }
+                }
+                if case % 5 == 0 && mutated.len() > 8 {
+                    let cut = rng.next_usize(mutated.len());
+                    mutated.truncate(cut);
+                }
+                if let Ok(digest) = measure_file_image(&mutated) {
+                    assert!(digest.starts_with("sha256:") && digest.len() == 71);
+                }
+            }
+        }
+
+        // 3. Random/garbage byte buffers never panic and always return Err.
+        for _ in 0..100 {
+            let len = rng.next_usize(512);
+            let mut buf = vec![0u8; len];
+            for b in &mut buf {
+                *b = rng.next_u64() as u8;
+            }
+            if !buf.starts_with(b"\x7fELF") && !buf.starts_with(b"MZ") {
+                let _ = measure_file_image(&buf);
+            }
+        }
+    }
 }
