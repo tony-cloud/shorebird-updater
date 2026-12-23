@@ -417,13 +417,13 @@ fn wrong_schema_version_and_invalid_bounds_fail_closed() {
     let first_grant = dup_grant["grants"][0].clone();
     dup_grant["grants"].as_array_mut().unwrap().push(first_grant);
 
-    for (label, doc) in [
-        ("time_floor > MAX_TIME", bad_time),
-        ("generation == 0", bad_gen),
-        ("epoch == 0", bad_epoch),
-        ("duplicate grant scope", dup_grant),
+    for (slug, label, doc) in [
+        ("time_floor_gt_max", "time_floor > MAX_TIME", bad_time),
+        ("generation_eq_0", "generation == 0", bad_gen),
+        ("epoch_eq_0", "epoch == 0", bad_epoch),
+        ("duplicate_grant_scope", "duplicate grant scope", dup_grant),
     ] {
-        let storage = tmp.path().join(format!("bounds-{}", label.replace(' ', "_")));
+        let storage = tmp.path().join(format!("bounds-{slug}"));
         let j = Journal::open(&storage, &journal_scope).unwrap();
         fs::create_dir_all(j.directory_path()).unwrap();
         fs::write(j.data_path(), serde_json::to_vec(&doc).unwrap()).unwrap();

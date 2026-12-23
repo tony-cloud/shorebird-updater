@@ -278,13 +278,14 @@ mod tests {
     use zip::ZipWriter;
 
     fn assert_error_is_file_not_found(error: &anyhow::Error) {
-        #[cfg(not(target_os = "windows"))]
-        assert!(error.to_string().contains("No such file or directory"));
-
-        #[cfg(target_os = "windows")]
-        assert!(error
-            .to_string()
-            .contains("The system cannot find the file specified"));
+        let is_not_found = error
+            .chain()
+            .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .any(|io_err| io_err.kind() == std::io::ErrorKind::NotFound);
+        assert!(
+            is_not_found,
+            "expected io::ErrorKind::NotFound, got: {error:?}"
+        );
     }
 
     // Takes a path to the zip to create as well as a list of file names to

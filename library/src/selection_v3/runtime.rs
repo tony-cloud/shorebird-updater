@@ -395,6 +395,11 @@ fn install(
     {
         let mut options = OpenOptions::new();
         options.read(true);
+        #[cfg(windows)]
+        {
+            // FlushFileBuffers (File::sync_all) requires GENERIC_WRITE on Windows.
+            options.write(true);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
