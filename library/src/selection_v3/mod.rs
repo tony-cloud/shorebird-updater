@@ -84,6 +84,12 @@ const TARGET: &[&str] = &[
     "base_artifact_hash",
     "host_abi_hash",
 ];
+pub(crate) const IOS_AOT_LINK: &str = "ios-aot-link";
+
+pub(crate) fn uses_native_transport(profile: &str) -> bool {
+    matches!(profile, "native-aot" | IOS_AOT_LINK)
+}
+
 const PACKAGE_LIMIT: u64 = 2 << 30;
 const PATCH_LIMIT: u64 = 128 << 20;
 
@@ -253,7 +259,13 @@ fn target_profile(release: &Value, target: &Value) -> Result<()> {
         Error::Scope,
     )?;
     ensure(
-        target["runtime_profile"] != "native-aot" || release["security_profile"] == "hardened",
+        !uses_native_transport(string(&target["runtime_profile"])?)
+            || release["security_profile"] == "hardened",
+        Error::Scope,
+    )?;
+    ensure(
+        target["runtime_profile"] != IOS_AOT_LINK
+            || (target["platform"] == "ios" && target["arch"] == "aarch64"),
         Error::Scope,
     )
 }
@@ -281,6 +293,10 @@ impl Authority {
         let mut platform_arch = Vec::new();
         for target in array(&p["targets"])? {
             target_profile(&p["release"], target)?;
+            ensure(
+                target["runtime_profile"] != IOS_AOT_LINK || !target["supplement"].is_null(),
+                Error::Scope,
+            )?;
             for blob in [&target["primary"], &target["supplement"]]
                 .into_iter()
                 .filter(|v| !v.is_null())
@@ -494,11 +510,12 @@ pub(crate) fn verify_statement(
     let p = &doc.payload;
     profile(&p["release"])?;
     target_profile(&p["release"], p)?;
-    let native = p["runtime_profile"] == "native-aot";
-    let (format, encryption) = if native {
-        ("native-aot-image-v1", "transport-aes-256-gcm")
-    } else {
-        ("open-aot-vmcode-encrypted-v1", "artifact-aes-256-gcm")
+    let runtime = string(&p["runtime_profile"])?;
+    let native = uses_native_transport(runtime);
+    let (format, encryption) = match runtime {
+        IOS_AOT_LINK => ("ios-aot-link-vmcode-v1", "transport-aes-256-gcm"),
+        "native-aot" => ("native-aot-image-v1", "transport-aes-256-gcm"),
+        _ => ("open-aot-vmcode-encrypted-v1", "artifact-aes-256-gcm"),
     };
     ensure(
         p["format"] == format
@@ -650,7 +667,9 @@ impl Selection {
         let d = &grant["descriptor"];
         let descriptor: crate::selection_v2::Descriptor =
             serde_json::from_value(d.clone()).map_err(|_| Error::Malformed)?;
-        descriptor.validate().map_err(|_| Error::Scope)?;
+        descriptor
+            .validate_for_protocol(3)
+            .map_err(|_| Error::Scope)?;
         let base = d["target"]["kind"] == "base";
         ensure(
             base == grant["installation_key_id"].is_null()
@@ -746,7 +765,7 @@ impl Selection {
                 )?;
             }
             let delivery = &p["delivery"];
-            if a["runtime_profile"] == "native-aot" {
+            if uses_native_transport(string(&a["runtime_profile"])?) {
                 let enc = &delivery["encryption"];
                 ensure(
                     !enc.is_null()

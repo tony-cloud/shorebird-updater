@@ -33,6 +33,8 @@ pub(crate) struct VmcodeHeader {
     pub release_text_sha256: [u8; 32],
     pub elf_sha256: [u8; 32],
     pub release_text_size: u32,
+    patch_text_size: u32,
+    links_end: u64,
 }
 
 fn u32_at(b: &[u8], o: usize) -> u32 {
@@ -108,6 +110,8 @@ pub(crate) fn parse_header(file: &mut impl Read, file_len: u64) -> anyhow::Resul
         release_text_sha256: b[48..80].try_into().unwrap(),
         elf_sha256: b[80..112].try_into().unwrap(),
         release_text_size: u32_at(&b, 112),
+        patch_text_size: u32_at(&b, 116),
+        links_end: HEADER_FIXED as u64 + link_count * LINK_ENTRY as u64,
     })
 }
 
@@ -146,8 +150,36 @@ pub(crate) fn verify_against_base(
     let mut file = open_regular_file(vmcode_path)?;
     let len = file.metadata()?.len();
     let header = parse_header(&mut file, len)?;
+    verify_images(&mut file, header, base)
+}
 
-    let elf = hash_range(&mut file, header.elf_offset, header.elf_size)
+/// Check the immutable v3 image before publishing it to the engine. The
+/// engine validates the snapshot symbols and links against the loaded VM.
+pub(crate) fn verify_memory(bytes: &[u8], base: &mut dyn ReadSeek) -> anyhow::Result<()> {
+    let mut file = std::io::Cursor::new(bytes);
+    let header = parse_header(&mut file, bytes.len() as u64)?;
+    let elf = header.elf_offset as usize;
+    if header.patch_text_size == 0 {
+        bail!("vmcode: empty patch text");
+    }
+    if bytes[header.links_end as usize..elf]
+        .iter()
+        .any(|b| *b != 0)
+    {
+        bail!("vmcode: nonzero link table padding");
+    }
+    if !bytes[elf..].starts_with(b"\x7fELF") {
+        bail!("vmcode: missing embedded ELF");
+    }
+    verify_images(&mut file, header, base)
+}
+
+fn verify_images(
+    file: &mut (impl Read + Seek),
+    header: VmcodeHeader,
+    base: &mut dyn ReadSeek,
+) -> anyhow::Result<()> {
+    let elf = hash_range(file, header.elf_offset, header.elf_size)
         .context("vmcode: reading the embedded ELF")?;
     if elf != header.elf_sha256 {
         bail!("vmcode: embedded ELF hash mismatch");
@@ -223,6 +255,24 @@ mod tests {
         let path = write(&dir, &vmcode(b"release text image", b"\x7fELFpatch"));
         assert!(is_vmcode(&path).unwrap());
         verify_against_base(&path, &mut base(b"data image....", b"release text image")).unwrap();
+    }
+
+    #[test]
+    fn verified_memory_rejects_malformed_headers_and_non_elf_payloads() {
+        let check = |bytes: &[u8]| verify_memory(bytes, &mut base(b"data", b"text"));
+        let mut bytes = vmcode(b"text", b"\x7fELFpatch");
+        bytes[32..36].copy_from_slice(&1u32.to_le_bytes());
+        bytes[HEADER_FIXED] = 4;
+        check(&bytes).unwrap();
+        bytes[HEADER_FIXED + LINK_ENTRY as usize] = 1;
+        assert!(check(&bytes).unwrap_err().to_string().contains("padding"));
+        bytes[HEADER_FIXED + LINK_ENTRY as usize] = 0;
+        bytes[116..120].fill(0);
+        assert!(check(&bytes)
+            .unwrap_err()
+            .to_string()
+            .contains("patch text"));
+        assert!(check(&vmcode(b"text", b"not an ELF")).is_err());
     }
 
     #[test]

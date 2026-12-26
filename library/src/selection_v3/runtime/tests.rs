@@ -53,10 +53,10 @@ fn doc(path: &str) -> Value {
 }
 
 #[derive(Clone, Debug)]
-struct Baseline;
+struct Baseline(&'static str);
 impl ExternalFileProvider for Baseline {
     fn open(&self) -> Result<Box<dyn ReadSeek>> {
-        Ok(Box::new(Cursor::new(bytes("content/native-base.bin"))))
+        Ok(Box::new(Cursor::new(bytes(self.0))))
     }
 }
 
@@ -194,18 +194,35 @@ impl Fixture {
     }
 
     fn with_initial_selection(native: bool, base: bool) -> Result<(Self, Selection)> {
+        Self::with_profile(if native { "native" } else { "interpreter" }, base)
+    }
+
+    fn with_profile(stem: &str, base: bool) -> Result<(Self, Selection)> {
         crate::testing_reset_config();
         mock_instant::global::MockClock::set_system_time(Duration::from_secs(NOW));
         let tmp = tempfile::tempdir()?;
-        let (os, request_name, stem, generation) = if native {
-            ("linux", "approved-native-delivery", "native", 1)
-        } else {
-            (
+        let (os, request_name, generation) = match stem {
+            "native" => ("linux", "approved-native-delivery", 1),
+            selection_v3::IOS_AOT_LINK => ("ios-aot-link", "approved-ios-aot-link-delivery", 1),
+            "interpreter" => (
                 "ios",
                 "approved-interpreter-envelope-wire-equals-transport",
-                "interpreter",
                 3,
-            )
+            ),
+            _ => unreachable!(),
+        };
+        let mixed = stem == selection_v3::IOS_AOT_LINK;
+        let native = stem != "interpreter";
+        let budget = if mixed { 32768 } else { 4096 };
+        let baseline = Baseline(if mixed {
+            "content/ios-aot-link-base.bin"
+        } else {
+            "content/native-base.bin"
+        });
+        let delegation = if mixed {
+            "certificates/generation-ios-aot-link.json".to_owned()
+        } else {
+            format!("certificates/generation-{generation}.json")
         };
         let yaml = String::from_utf8(bytes(&format!("package/{os}/shorebird.yaml")))?;
         let parsed = YamlConfig::from_yaml(&yaml).map_err(anyhow::Error::msg)?;
@@ -233,15 +250,15 @@ impl Fixture {
             base_artifact_hash: text("base_artifact_hash"),
             host_abi_hash: request["host_abi_hash"].as_str().map(str::to_owned),
         };
-        package.check_scope(&scope, &parsed, 4096)?;
+        package.check_scope(&scope, &parsed, budget)?;
         let config = UpdateConfig {
             selection_protocol: 3,
             selection_package: Some(package.clone()),
             selection_scope: Some(scope.clone()),
-            selection_baseline: Some(Box::new(Baseline)),
+            selection_baseline: Some(Box::new(baseline.clone())),
             native_options: native_boot::NativeOptions {
                 capability: u32::from(native) * 2,
-                max_image_bytes: 4096,
+                max_image_bytes: budget,
             },
             storage_dir: tmp.path().join("storage"),
             download_dir: tmp.path().join("downloads"),
@@ -254,14 +271,16 @@ impl Fixture {
             protected_original: None,
             base_url: "https://patches.example.test:8443".into(),
             network_hooks: NetworkHooks {
-                download_to_path_fn: Some(if native {
+                download_to_path_fn: Some(if mixed {
+                    |_, path, _| fixture_download("content/ios-aot-link-delivery.bin", path)
+                } else if native {
                     |_, path, _| fixture_download("content/native-delivery.bin", path)
                 } else {
                     |_, path, _| fixture_download("content/interpreter-transport.zst", path)
                 }),
                 ..NetworkHooks::default()
             },
-            file_provider: Box::new(Baseline),
+            file_provider: Box::new(baseline),
             patch_public_key: None,
             patch_decryption_key_provider: None,
             patch_decryption_key_provider_v2: None,
@@ -284,7 +303,7 @@ impl Fixture {
             &fixture.config.storage_dir,
             &scope,
             &doc(&format!("trust/current-generation-{generation}.json")),
-            &doc(&format!("certificates/generation-{generation}.json")),
+            &doc(&delegation),
             || NOW,
         )?;
         let envelope = doc(&format!("certificates/selection-{stem}.json"));
@@ -315,7 +334,7 @@ impl Fixture {
             &request,
             &statement,
             &selection,
-            4096,
+            budget,
             || NOW,
         )?;
         let selected = current(&fixture.config)?
@@ -407,7 +426,12 @@ impl Fixture {
             "requested_key_id": requested,
         }))?);
         if selected.native() {
-            assert_eq!(handle, known["native_delivery_cache_handle"]);
+            let expected = if statement["runtime_profile"] == selection_v3::IOS_AOT_LINK {
+                "ios_aot_link_delivery_cache_handle"
+            } else {
+                "native_delivery_cache_handle"
+            };
+            assert_eq!(handle, known[expected]);
         }
         *self.provider.cached.lock().unwrap() = Some((handle, key));
         Ok(())
@@ -790,6 +814,257 @@ fn manual_update_provisions_renewed_grant_for_cached_interpreter_bytes() -> Resu
         assert_eq!(fixture.provider.key_creates.load(Ordering::SeqCst), 0);
         Ok(())
     })
+}
+
+#[test]
+#[serial]
+fn ios_aot_link_requires_v3_signed_mode_and_bounded_memory() -> Result<()> {
+    let (fixture, selected) = Fixture::with_profile(selection_v3::IOS_AOT_LINK, false)?;
+    let config = &fixture.config;
+    let package = config.selection_package.as_ref().unwrap();
+    let scope = config.selection_scope.as_ref().unwrap();
+    let raw = serde_json::to_vec(scope)?;
+    assert!(crate::selection_v2::ReleaseScope::from_json(&raw).is_err());
+    assert_eq!(
+        crate::selection_v2::ReleaseScope::from_json_for_protocol(&raw, 3)?,
+        *scope
+    );
+    let descriptor: crate::selection_v2::Descriptor =
+        serde_json::from_value(selected.online.payload["grant"]["descriptor"].clone())?;
+    assert!(descriptor.validate().is_err());
+    assert!(config.native_options.encrypted(config));
+    assert_eq!(
+        config.native_options.validate(3, Some(scope)).is_ok(),
+        cfg!(all(target_os = "ios", target_arch = "aarch64"))
+    );
+    for (capability, max_image_bytes) in [(0, 32768), (1, 32768), (2, 0)] {
+        assert!(native_boot::NativeOptions {
+            capability,
+            max_image_bytes
+        }
+        .validate(3, Some(scope))
+        .is_err());
+    }
+    let yaml = |name| -> Result<_> {
+        let text = String::from_utf8(bytes(&format!("package/ios-aot-link/{name}.yaml")))?;
+        let parsed = YamlConfig::from_yaml(&text).map_err(anyhow::Error::msg)?;
+        selection_v3::verify_installed_policy(&parsed, &text)?;
+        Ok(parsed)
+    };
+    assert!(yaml("protocol-2").is_err());
+    for mode in ["native-mode", "snapshot-hash", "structural", "replacement"] {
+        assert!(
+            package.check_scope(scope, &yaml(mode)?, 32768).is_err(),
+            "{mode}"
+        );
+    }
+    let parsed = yaml("shorebird")?;
+    for budget in [0, 32769] {
+        assert!(package.check_scope(scope, &parsed, budget).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn ios_aot_link_public_update_requires_enrollment_and_redeems_native_key() -> Result<()> {
+    use crate::c_api::engine::*;
+    let (mut fixture, selected) = Fixture::with_profile(selection_v3::IOS_AOT_LINK, false)?;
+    let delivery_key = fixture.provider.cached.lock().unwrap().take().unwrap();
+    // Start with an independent, unenrolled journal and no device key cache.
+    fixture.config.storage_dir = fixture._temp.path().join("fresh");
+    fixture.cold_restart()?;
+    updater::load_state_unselected(&fixture.config)?.set_client_id_override(CLIENT)?;
+    fixture
+        .provider
+        .allow_provisioning
+        .store(true, Ordering::SeqCst);
+    let audience = Installed::new(&fixture.config)?.package.service.origin();
+    let authority = json!({
+        "trust": doc("trust/current-generation-1.json"),
+        "delegation": doc("certificates/generation-ios-aot-link.json"),
+    });
+    let payload = selected.online.payload;
+    let server = move |operation, request: &Value| {
+        let result = match operation {
+            V3Control::Authority => authority.clone(),
+            V3Control::Check => {
+                let mut response = doc("responses/ios-aot-link-patch.json");
+                let mut online = payload.clone();
+                online["request"] = request["request"].clone();
+                response["selection"] = sign_online(&online, "online-1")?;
+                response
+            }
+            V3Control::Challenge => {
+                let mut issued = request.clone();
+                issued.as_object_mut().unwrap().remove("version");
+                let enroll = request["action"] == "enroll";
+                if !enroll {
+                    assert_eq!(request["action"], "native-key");
+                    assert_eq!(request["grant_sha256"], payload["grant_sha256"]);
+                    assert_eq!(
+                        request["requested_key_id"],
+                        payload["delivery"]["encryption"]["key_id"]
+                    );
+                }
+                issued["nonce"] = json!(STANDARD.encode([u8::from(enroll); 32]));
+                issued["audience"] = json!(audience);
+                issued["binding_revision"] = json!("7");
+                issued["expires_at"] = json!((NOW + 60).to_string());
+                json!({"version": 3, "challenge": issued})
+            }
+            V3Control::RedeemEnrollment => json!({
+                "version": 3,
+                "installation_key_id": request["challenge"]["installation_key_id"],
+                "binding_revision": "7",
+            }),
+            V3Control::RedeemKey => {
+                let challenge = &request["challenge"];
+                json!({
+                    "version": 3,
+                    "installation_key_id": challenge["installation_key_id"],
+                    "generation": challenge["generation"],
+                    "epoch": challenge["epoch"],
+                    "grant_sha256": challenge["grant_sha256"],
+                    "statement_sha256": payload["grant"]["statement_sha256"],
+                    "requested_key_id": challenge["requested_key_id"],
+                    "key": STANDARD.encode(delivery_key.1),
+                })
+            }
+        };
+        Ok(serde_json::to_vec(&result)?)
+    };
+    v3_testing::with_control(server, || -> Result<()> {
+        assert_eq!(public_update_status(), dart::SHOREBIRD_UPDATE_ERROR);
+        assert!(fixture.provider.cached.lock().unwrap().is_none());
+        assert_eq!(fixture.provider.operations.load(Ordering::SeqCst), 0);
+        let raw = shorebird_begin_installation_enrollment_v3();
+        assert!(!raw.is_null());
+        let context: Value = serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes())?;
+        unsafe { shorebird_free_string(raw) };
+        let receipt = serde_json::to_vec(&json!({
+            "version": 3,
+            "generation": context["generation"],
+            "delegation_sha256": context["delegation_sha256"],
+            "request_id": "11111111-1111-4111-8111-111111111111",
+            "binding_revision": "7",
+            "installation_key_id": context["installation_key_id"],
+        }))?;
+        assert!(unsafe {
+            shorebird_complete_installation_enrollment_v3(receipt.as_ptr(), receipt.len())
+        });
+        assert_eq!(public_update_status(), dart::SHOREBIRD_UPDATE_INSTALLED);
+        assert_eq!(
+            *fixture.provider.cached.lock().unwrap(),
+            Some(delivery_key.clone())
+        );
+        let check = || dart::shorebird_check_for_downloadable_update(std::ptr::null());
+        let status = || -> Result<Value> {
+            Ok(serde_json::from_str(
+                &native_boot::selection_status_json()?.unwrap(),
+            )?)
+        };
+        assert!(!check());
+        fixture.provider.cached.lock().unwrap().take();
+        fixture.cold_restart()?;
+        let reads = fixture.provider.key_reads.load(Ordering::SeqCst);
+        // Durable ciphertext is ready until a provider read observes a missing key.
+        assert_eq!(status()?["next_boot"]["reason"], "ready");
+        assert_eq!(fixture.provider.key_reads.load(Ordering::SeqCst), reads);
+        assert!(native_boot::prepare()?.patch.is_none());
+        assert_eq!(status()?["next_boot"]["reason"], "key_unavailable");
+        assert!(updater::next_boot_patch()?.is_none());
+        config::with_config_mut(|config| {
+            config.as_mut().unwrap().network_hooks.download_to_path_fn =
+                Some(|_, _, _| anyhow::bail!("Must reuse cached iOS delivery"));
+        });
+        assert!(check());
+        assert!(fixture.provider.cached.lock().unwrap().is_none());
+        assert_eq!(public_update_status(), dart::SHOREBIRD_UPDATE_INSTALLED);
+        assert_eq!(*fixture.provider.cached.lock().unwrap(), Some(delivery_key));
+        assert_eq!(status()?["next_boot"]["reason"], "ready");
+        assert!(!check());
+        assert!(native_boot::prepare()?.patch.is_none());
+        Ok(())
+    })?;
+    fixture.cold_restart()?;
+    let source = native_boot::prepare()?;
+    assert_eq!(
+        source.memory.unwrap().bytes(),
+        bytes("content/ios-aot-link-artifact.bin")
+    );
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn ios_aot_link_v3_leases_verified_vmcode_and_quarantines_failed_boot() -> Result<()> {
+    use crate::c_api::{admission::shorebird_commit_load_source, engine::*};
+    let (fixture, selected) = Fixture::with_profile(selection_v3::IOS_AOT_LINK, false)?;
+    let path = fixture.install(&selected)?;
+    let artifact = bytes("content/ios-aot-link-artifact.bin");
+    assert_eq!(fs::read(path)?, bytes("content/ios-aot-link-delivery.bin"));
+    fixture.cold_restart()?;
+    assert!(shorebird_next_boot_patch_path().is_null());
+    let mut source: ShorebirdBootSource = unsafe { std::mem::zeroed() };
+    source.struct_size = std::mem::size_of_val(&source);
+    assert!(unsafe { shorebird_prepare_boot_source(&mut source) });
+    assert_eq!(source.kind, 3);
+    assert!(source.path.is_null() && source.fd == -1);
+    let id = source.selection_id;
+    let number = selected.patch_number().unwrap();
+    assert_eq!(source.patch_number, number as u64);
+    assert_eq!(source.image_size, artifact.len() as u64);
+    let mut lease: ShorebirdBootMemory = unsafe { std::mem::zeroed() };
+    lease.struct_size = std::mem::size_of_val(&lease);
+    assert!(unsafe { shorebird_acquire_boot_source_memory(id, &mut lease) });
+    unsafe { shorebird_release_boot_source(&mut source) };
+    assert_eq!(lease.length, artifact.len() as u64);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(lease.data, lease.length as usize) },
+        artifact
+    );
+    assert!(shorebird_begin_boot_source(id));
+    assert_eq!(
+        resolve(id, &Sha256::digest(&artifact).into(), "invalid"),
+        (false, [0; 32])
+    );
+    let mut identity = vec![b'S'];
+    identity.extend(id.to_be_bytes());
+    assert!(unsafe {
+        shorebird_commit_load_source(false, identity.as_ptr(), identity.len(), false)
+    });
+    unsafe { shorebird_release_boot_source_memory(&mut lease) };
+    assert_eq!(updater::running_patch()?.unwrap().number, number);
+    let status = || -> Result<Value> {
+        Ok(serde_json::from_str(
+            &native_boot::selection_status_json()?.unwrap(),
+        )?)
+    };
+    assert_eq!(status()?["current"]["patch_number"], number.to_string());
+    updater::report_launch_failure()?;
+    fixture.cold_restart()?;
+    assert!(native_boot::prepare()?.patch.is_none());
+    assert_eq!(status()?["next_boot"]["reason"], "quarantined");
+    Ok(())
+}
+
+#[test]
+#[serial]
+fn ios_aot_link_refuses_tampered_transport_and_changed_release_text() -> Result<()> {
+    let (mut fixture, selected) = Fixture::with_profile(selection_v3::IOS_AOT_LINK, false)?;
+    let path = fixture.install(&selected)?;
+    let mut wire = fs::read(&path)?;
+    wire[0] ^= 1;
+    fs::write(&path, &wire)?;
+    fixture.cold_restart()?;
+    assert!(native_boot::prepare()?.patch.is_none());
+    wire[0] ^= 1;
+    fs::write(&path, wire)?;
+    fixture.config.selection_baseline = Some(Box::new(Baseline("content/native-base.bin")));
+    fixture.cold_restart()?;
+    assert!(native_boot::prepare()?.patch.is_none());
+    Ok(())
 }
 
 #[test]

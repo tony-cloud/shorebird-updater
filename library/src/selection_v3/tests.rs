@@ -99,8 +99,50 @@ fn verifies_authority_artifact_and_selection_corpus() {
             ));
         }
     }
-    assert_eq!(count, 125);
+    assert_eq!(count, 139);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn activation_patch_groups_are_optional_and_bounded() {
+    use serde_json::json;
+
+    for kind in ["activation-request", "activation-response"] {
+        let legacy = doc(&json!(format!("admin/{kind}.json"))).unwrap();
+        shape(kind, &legacy).unwrap();
+        let mut body = legacy.clone();
+        body["patch_groups"] = json!(["second", "first", "second"]);
+        shape(kind, &body).unwrap();
+        for key in legacy.as_object().unwrap().keys() {
+            let mut missing = body.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(shape(kind, &missing).is_err(), "{kind} missing {key}");
+        }
+        let mut unknown = legacy.clone();
+        unknown["groups"] = body["patch_groups"].clone();
+        assert!(shape(kind, &unknown).is_err());
+
+        for groups in [json!(vec!["a"; 10]), json!(["é".repeat(32768)])] {
+            body["patch_groups"] = groups;
+            shape(kind, &body).unwrap();
+        }
+        for invalid in [
+            json!(null),
+            json!("one"),
+            json!([]),
+            json!([1]),
+            json!([""]),
+            json!(["line\nbreak"]),
+            json!(vec!["a"; 11]),
+            json!(["é".repeat(32769)]),
+        ] {
+            body["patch_groups"] = invalid;
+            assert!(
+                shape(kind, &body).is_err(),
+                "{kind} accepted invalid groups"
+            );
+        }
+    }
 }
 
 #[test]

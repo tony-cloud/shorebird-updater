@@ -368,7 +368,7 @@ pub(crate) fn set_config_with_binding(
 
     let selection_baseline = if selection_scope
         .as_ref()
-        .is_some_and(|s| s.runtime_profile == "native-aot")
+        .is_some_and(|s| crate::selection_v3::uses_native_transport(&s.runtime_profile))
     {
         None
     } else {
@@ -416,7 +416,7 @@ pub(crate) fn set_config_with_binding(
         bail!("Encrypted native initialization must complete before this updater can be used");
     }
     if let Some(scope) = &new_config.selection_scope {
-        scope.validate()?;
+        scope.validate_for_protocol(protocol)?;
         anyhow::ensure!(
             checked
                 && scope.app_id == new_config.app_id
@@ -440,41 +440,13 @@ pub(crate) fn set_config_with_binding(
         if let Some(package) = &new_config.selection_package {
             package.check_scope(scope, yaml, new_config.native_options.max_image_bytes)?;
         }
-        use sha2::{Digest, Sha256};
-        let mut base = if scope.runtime_profile == "native-aot" {
-            anyhow::ensure!(
-                new_config.native_options.encrypted(&new_config),
-                "Native selection requires a supported sealed FD or verified memory route"
-            );
-            // Android resolves the actual original libapp.so inside the
-            // installed APK; Apple/native keep their existing base stream.
-            crate::updater::patch_base(&new_config)?
-        } else {
-            anyhow::ensure!(
-                new_config.patch_decryption_key_provider_v2.is_none(),
-                "Interpreter v2 owns artifact keys in the engine"
-            );
-            new_config
-                .selection_baseline
-                .as_ref()
-                .context("Selection requires an independently supplied original bytecode baseline")?
-                .open()?
-        };
-        let mut digest = Sha256::new();
-        let mut buffer = [0u8; 8192];
-        loop {
-            let count = std::io::Read::read(&mut base, &mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            digest.update(&buffer[..count]);
+        if scope.runtime_profile != crate::selection_v3::IOS_AOT_LINK {
+            verify_selection_baseline(&new_config, scope)?;
         }
-        anyhow::ensure!(
-            hex::encode(digest.finalize()) == scope.base_artifact_hash,
-            "Compiled baseline does not match installed original bytes"
-        );
     }
-    new_config.native_options.validate()?;
+    new_config
+        .native_options
+        .validate(protocol, new_config.selection_scope.as_ref())?;
     crate::encrypted_patch::validate_config(&new_config)?;
 
     let validate_current_inputs = |new_config: &UpdateConfig| -> Result<()> {
@@ -510,6 +482,17 @@ pub(crate) fn set_config_with_binding(
         None
     };
 
+    // The iOS host probe pins the installed data and text images for this
+    // attempt. Measure that snapshot before publishing any updater state.
+    if let Some(scope) = new_config
+        .selection_scope
+        .as_ref()
+        .filter(|s| s.runtime_profile == crate::selection_v3::IOS_AOT_LINK)
+    {
+        anyhow::ensure!(host_fingerprint.is_some(), "Missing pinned iOS host");
+        verify_selection_baseline(&new_config, scope)?;
+    }
+
     let mut config = global_config().lock().expect("Config poisoned");
     crate::admission::publish_config(installed.mac_resource.as_ref(), || {
         if config.already_admitted(initialization.as_ref())? {
@@ -539,6 +522,46 @@ pub(crate) fn set_config_with_binding(
         config.host_fingerprint = host_fingerprint;
         Ok(())
     })
+}
+
+fn verify_selection_baseline(
+    config: &UpdateConfig,
+    scope: &crate::selection_v2::ReleaseScope,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut base = if crate::selection_v3::uses_native_transport(&scope.runtime_profile) {
+        anyhow::ensure!(
+            config.native_options.encrypted(config),
+            "Native selection requires a supported sealed FD or verified memory route"
+        );
+        // Android resolves the actual original libapp.so inside the
+        // installed APK; Apple/native keep their existing base stream.
+        crate::updater::patch_base(config)?
+    } else {
+        anyhow::ensure!(
+            config.patch_decryption_key_provider_v2.is_none(),
+            "Interpreter v2 owns artifact keys in the engine"
+        );
+        config
+            .selection_baseline
+            .as_ref()
+            .context("Selection requires an independently supplied original bytecode baseline")?
+            .open()?
+    };
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = std::io::Read::read(&mut base, &mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    anyhow::ensure!(
+        hex::encode(digest.finalize()) == scope.base_artifact_hash,
+        "Compiled baseline does not match installed original bytes"
+    );
+    Ok(())
 }
 
 // Arch/Platform names need to be kept in sync with the shorebird cli.

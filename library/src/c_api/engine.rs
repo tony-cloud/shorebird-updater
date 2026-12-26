@@ -694,7 +694,10 @@ pub(super) unsafe fn initialize_checked(
             }
             let scope_bytes =
                 scope_bytes.ok_or_else(|| anyhow::anyhow!("Missing or oversized release scope"))?;
-            let scope = crate::selection_v2::ReleaseScope::from_json(scope_bytes)?;
+            let scope = crate::selection_v2::ReleaseScope::from_json_for_protocol(
+                scope_bytes,
+                protocol as u8,
+            )?;
             #[cfg(target_os = "linux")]
             if installed.parsed.deployment_trust.as_deref() == Some("linux-protected-deployment") {
                 crate::integrity::check_linux_scope(&crate::security::compiled(), scope_bytes)?;

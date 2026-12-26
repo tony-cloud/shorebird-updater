@@ -28,6 +28,8 @@ pub(crate) struct Package {
     minimum: u64,
     development: bool,
     trust: VerifiedTrust,
+    // Process-local only. A status read must never call Keychain under a journal lock.
+    missing_link_key: std::sync::Mutex<Option<(Value, Value)>>,
 }
 
 impl Package {
@@ -96,7 +98,37 @@ impl Package {
             minimum: policy.min_delegations_version,
             development: policy.development_exceptions,
             trust,
+            missing_link_key: std::sync::Mutex::new(None),
         })
+    }
+
+    pub(super) fn observe_link_key(&self, selection: &Selection, available: bool) {
+        if !selection.linked() {
+            return;
+        }
+        let payload = &selection.online.payload;
+        let identity = (
+            payload["grant_sha256"].clone(),
+            payload["delivery"]["encryption"]["key_id"].clone(),
+        );
+        let mut missing = self.missing_link_key.lock().expect("Key status poisoned");
+        if !available {
+            *missing = Some(identity);
+        } else if missing.as_ref() == Some(&identity) {
+            *missing = None;
+        }
+    }
+
+    pub(super) fn link_key_missing(&self, selection: &Selection) -> bool {
+        let payload = &selection.online.payload;
+        self.missing_link_key
+            .lock()
+            .expect("Key status poisoned")
+            .as_ref()
+            .is_some_and(|(grant, key)| {
+                *grant == payload["grant_sha256"]
+                    && *key == payload["delivery"]["encryption"]["key_id"]
+            })
     }
 
     pub(crate) fn check_scope(
@@ -110,11 +142,12 @@ impl Package {
                 && self.release["release_version"] == scope.release_version,
             Error::Scope,
         )?;
-        let native = scope.runtime_profile == "native-aot";
+        let native = super::uses_native_transport(&scope.runtime_profile);
+        scope.validate_for_protocol(3).map_err(|_| Error::Scope)?;
         ensure(
             yaml.runtime_mode.as_deref().unwrap_or("native-aot")
                 == if native {
-                    "native-aot"
+                    scope.runtime_profile.as_str()
                 } else {
                     "dart-bytecode-interpreter"
                 },

@@ -3161,6 +3161,7 @@ patch_verification: bogus_mode
         assert!(crate::vmcode::is_vmcode(&output_path).unwrap());
         let mut base = fs::File::open(var("SHOREBIRD_E2E_BASE")).unwrap();
         crate::vmcode::verify_against_base(&output_path, &mut base).unwrap();
+        crate::vmcode::verify_memory(&actual, &mut base).unwrap();
         if let Ok(hash) = std::env::var("SHOREBIRD_E2E_HASH") {
             super::check_hash(&output_path, &hash).unwrap();
         }

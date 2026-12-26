@@ -25,7 +25,20 @@ pub(crate) struct NativeOptions {
     pub max_image_bytes: u64,
 }
 impl NativeOptions {
-    pub(crate) fn validate(self) -> Result<()> {
+    pub(crate) fn validate(
+        self,
+        protocol: u8,
+        scope: Option<&crate::selection_v2::ReleaseScope>,
+    ) -> Result<()> {
+        if protocol == 3 && scope.is_some_and(|s| s.runtime_profile == selection_v3::IOS_AOT_LINK) {
+            ensure!(
+                cfg!(all(target_os = "ios", target_arch = "aarch64"))
+                    && self.capability == 2
+                    && self.max_image_bytes > 0,
+                "Linked iOS patches require a bounded verified memory source on iOS arm64"
+            );
+            return Ok(());
+        }
         ensure!(self.capability <= 2, "Unknown native source capability");
         if self.capability == 1 {
             ensure!(
@@ -57,7 +70,7 @@ impl NativeOptions {
                     && config
                         .selection_scope
                         .as_ref()
-                        .is_some_and(|s| s.runtime_profile == "native-aot")))
+                        .is_some_and(|s| selection_v3::uses_native_transport(&s.runtime_profile))))
     }
 }
 
@@ -126,7 +139,7 @@ pub(crate) fn initialize_admitted(
 ) -> Result<()> {
     installed.require_protocol(u32::from(protocol))?;
     crate::config::require_selection_protocol(protocol);
-    options.validate()?;
+    options.validate(protocol, scope.as_ref())?;
     let identity = Initialization {
         app: app.clone(),
         #[cfg(target_os = "linux")]
@@ -1477,14 +1490,14 @@ mod tests {
     }
     #[test]
     #[serial]
-    fn verified_memory_capability_is_windows_only_and_provider_free_budget_is_unchanged() {
+    fn legacy_verified_memory_capability_is_windows_only_and_provider_free_budget_is_unchanged() {
         crate::testing_reset_config();
         assert_eq!(
             NativeOptions {
                 capability: 2,
                 max_image_bytes: 0
             }
-            .validate()
+            .validate(1, None)
             .is_ok(),
             cfg!(target_os = "windows")
         );
@@ -1499,7 +1512,7 @@ mod tests {
             capability: 1,
             max_image_bytes: 1
         }
-        .validate()
+        .validate(1, None)
         .is_err());
     }
 
@@ -1534,7 +1547,7 @@ mod tests {
             capability,
             max_image_bytes: 0
         }
-        .validate()
+        .validate(1, None)
         .is_err());
         let options = NativeOptions {
             capability,

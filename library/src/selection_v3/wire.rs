@@ -200,10 +200,14 @@ fn validate(spec: &Value, v: &Value) -> Result<()> {
         Some("null") => ensure(v.is_null(), Error::Malformed),
         Some("object") => {
             let fields = v.as_object().ok_or(Error::Malformed)?;
-            let required = spec["properties"].as_object().ok_or(Error::Malformed)?;
-            ensure(fields.len() == required.len(), Error::Malformed)?;
-            for (key, rule) in required {
-                validate(rule, fields.get(key).ok_or(Error::Malformed)?)?;
+            let properties = spec["properties"].as_object().ok_or(Error::Malformed)?;
+            let required = spec["required"].as_array().ok_or(Error::Malformed)?;
+            for key in required {
+                let name = key.as_str().ok_or(Error::Malformed)?;
+                ensure(fields.contains_key(name), Error::Malformed)?;
+            }
+            for (key, value) in fields {
+                validate(properties.get(key).ok_or(Error::Malformed)?, value)?;
             }
             Ok(())
         }
