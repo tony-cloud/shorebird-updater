@@ -54,6 +54,7 @@ pipe = "0.4.0"
 ureq = { version = "3", default-features = false, features = ["json", "rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"
+rustls-webpki = { version = "0.103.16", default-features = false }
 webpki-roots = "1"
 url = "=2.5.8"
 ring = "0.17.8"

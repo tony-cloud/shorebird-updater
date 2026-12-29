@@ -72,8 +72,8 @@ impl SpkiPinPolicy {
 
     /// Build a Rustls `ClientConfig` that enforces standard X.509 chain +
     /// hostname validation FIRST (against `private_ca_der` if provided, or
-    /// WebPKI roots otherwise) and then requires at least one certificate in
-    /// the verified chain to match a configured SPKI SHA-256 pin.
+    /// WebPKI roots otherwise) and then requires the leaf or a verified
+    /// intermediate to match a configured SPKI SHA-256 pin.
     pub(crate) fn build_pinned_client_config(
         &self,
         private_ca_der: Option<&[u8]>,
@@ -91,11 +91,14 @@ impl SpkiPinPolicy {
             },
         };
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let webpki = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        let roots = Arc::new(roots);
+        let webpki = WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
             .build()
             .map_err(|_| INVALID_PINS)?;
         let verifier = Arc::new(PinnedServerCertVerifier {
             inner: webpki,
+            roots,
+            algorithms: provider.signature_verification_algorithms,
             policy: self.clone(),
         });
         let config = ClientConfig::builder_with_provider(provider)
@@ -129,26 +132,6 @@ impl SpkiPinPolicy {
 
     pub(crate) fn pins(&self) -> &[[u8; 32]] {
         &self.pins
-    }
-
-    /// Verify that at least one certificate in an ALREADY chain-and-hostname-verified
-    /// TLS certificate chain matches one of the configured SPKI SHA-256 pins.
-    pub(crate) fn verify_verified_chain(
-        &self,
-        end_entity_der: &[u8],
-        intermediates_der: &[&[u8]],
-    ) -> Result<()> {
-        let end_digest = spki_sha256(end_entity_der)?;
-        if self.pins.iter().any(|pin| pin == &end_digest) {
-            return Ok(());
-        }
-        for cert_der in intermediates_der {
-            let digest = spki_sha256(cert_der)?;
-            if self.pins.iter().any(|pin| pin == &digest) {
-                return Ok(());
-            }
-        }
-        Err(PIN_MISMATCH)
     }
 }
 
@@ -310,9 +293,48 @@ pub(crate) fn reject_other_protocol_spki_pins(text: &str) -> Result<()> {
 /// Rustls `ServerCertVerifier` enforcing standard WebPKI/CA chain + hostname
 /// verification BEFORE checking the operator-configured SPKI SHA-256 pin set.
 #[derive(Debug)]
-pub(crate) struct PinnedServerCertVerifier {
-    pub(crate) inner: Arc<WebPkiServerVerifier>,
-    pub(crate) policy: SpkiPinPolicy,
+struct PinnedServerCertVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    roots: Arc<RootCertStore>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+    policy: SpkiPinPolicy,
+}
+
+impl PinnedServerCertVerifier {
+    fn verify_pins(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<()> {
+        if self.policy.pins().contains(&spki_sha256(end_entity)?) {
+            return Ok(());
+        }
+        if intermediates.is_empty() {
+            return Err(PIN_MISMATCH);
+        }
+
+        // Rustls discards WebPKI's chosen path. Rebuild it with the same inputs
+        // only on a leaf miss. A peer may send extra certificates, including roots.
+        let leaf = webpki::EndEntityCert::try_from(end_entity).map_err(|_| INVALID_PINS)?;
+        let path = leaf
+            .verify_for_usage(
+                self.algorithms.all,
+                &self.roots.roots,
+                intermediates,
+                now,
+                webpki::KeyUsage::server_auth(),
+                None,
+                None,
+            )
+            .map_err(|_| INVALID_PINS)?;
+        for cert in path.intermediate_certificates() {
+            if self.policy.pins().contains(&spki_sha256(&cert.der())?) {
+                return Ok(());
+            }
+        }
+        Err(PIN_MISMATCH)
+    }
 }
 
 impl ServerCertVerifier for PinnedServerCertVerifier {
@@ -324,7 +346,6 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, TlsError> {
-        // 1. Standard WebPKI chain AND hostname verification ALWAYS runs first.
         let verified = self.inner.verify_server_cert(
             end_entity,
             intermediates,
@@ -332,10 +353,7 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
             ocsp_response,
             now,
         )?;
-        // 2. Enforce SPKI pin set against the verified chain.
-        let inter_slices: Vec<&[u8]> = intermediates.iter().map(|c| c.as_ref()).collect();
-        self.policy
-            .verify_verified_chain(end_entity.as_ref(), &inter_slices)
+        self.verify_pins(end_entity, intermediates, now)
             .map_err(|err| {
                 TlsError::InvalidCertificate(CertificateError::Other(rustls::OtherError(
                     Arc::new(err),
@@ -376,7 +394,7 @@ mod tests {
         time_provider::TimeProvider,
         ClientConnection, ServerConfig, ServerConnection,
     };
-    use std::{fs, io::Cursor, path::Path, time::Duration};
+    use std::{fs, io::Cursor, time::Duration};
 
     // Valid point inside the testdata/first-party-tls certificate validity windows.
     const TEST_NOW: u64 = 1_796_256_000; // 2026-12-03T00:00:00Z
@@ -405,36 +423,22 @@ mod tests {
         server_name: &str,
         policy: Option<SpkiPinPolicy>,
     ) -> std::result::Result<(), TlsError> {
-        let mut roots = RootCertStore::empty();
-        roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let client_cfg = match policy {
-            Some(pin_policy) => {
-                let webpki = WebPkiServerVerifier::builder_with_provider(
-                    Arc::new(roots),
-                    provider.clone(),
-                )
-                .build()
-                .unwrap();
-                let verifier = Arc::new(PinnedServerCertVerifier {
-                    inner: webpki,
-                    policy: pin_policy,
-                });
-                ClientConfig::builder_with_details(provider.clone(), Arc::new(FrozenClock(TEST_NOW)))
-                    .with_safe_default_protocol_versions()
-                    .unwrap()
-                    .dangerous()
-                    .with_custom_certificate_verifier(verifier)
-                    .with_no_client_auth()
-            }
+        let mut client_cfg = match policy {
+            Some(policy) => policy.build_pinned_client_config(Some(ca_der)).unwrap(),
             None => {
-                ClientConfig::builder_with_details(provider.clone(), Arc::new(FrozenClock(TEST_NOW)))
-                    .with_safe_default_protocol_versions()
-                    .unwrap()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth()
+                let mut roots = RootCertStore::empty();
+                roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
+                Arc::new(
+                    ClientConfig::builder_with_provider(provider.clone())
+                        .with_safe_default_protocol_versions()
+                        .unwrap()
+                        .with_root_certificates(roots)
+                        .with_no_client_auth(),
+                )
             }
         };
+        Arc::get_mut(&mut client_cfg).unwrap().time_provider = Arc::new(FrozenClock(TEST_NOW));
         let server_cfg = ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -447,7 +451,7 @@ mod tests {
             )
             .unwrap();
         let mut client = ClientConnection::new(
-            Arc::new(client_cfg),
+            client_cfg,
             ServerName::try_from(server_name.to_owned()).unwrap(),
         )
         .unwrap();
@@ -529,6 +533,52 @@ mod tests {
     }
 
     #[test]
+    fn spki_pinning_accepts_only_the_leaf_or_a_verified_intermediate() {
+        let root = cert_bytes("update-ca.der");
+        let leaf = cert_bytes("ip-leaf.pem");
+        let key = cert_bytes("ip-leaf-key.pem");
+        // This cross-signed P4 test certificate uses the public fixture parameters
+        // certificate("provider-ca", issuer="update-ca", ca=True, path_length=0).
+        let intermediate = include_bytes!("../../testdata/provider-intermediate.pem");
+        let intermediate_der = CertificateDer::from_pem_slice(intermediate).unwrap();
+        let pin = |cert: &[u8]| format_pin(&spki_sha256(cert).unwrap());
+        let policy = |current: &str, backup: &str| {
+            SpkiPinPolicy::from_pins("https://127.0.0.1", &format!("{current},{backup}")).unwrap()
+        };
+        let intermediate_pin = pin(&intermediate_der);
+        let backup = pin(&cert_bytes("dns-leaf.der"));
+        let leaf_pin = pin(&cert_bytes("ip-leaf.der"));
+        let overlap = policy(&intermediate_pin, &leaf_pin);
+        let host = "127.0.0.1";
+
+        // The same intermediate is necessary for the provider leaf and unused for the IP leaf.
+        let provider_chain = [cert_bytes("provider-ip-leaf.pem"), intermediate.to_vec()].concat();
+        handshake(
+            &root,
+            &provider_chain,
+            &cert_bytes("provider-ip-leaf-key.pem"),
+            host,
+            Some(overlap.clone()),
+        )
+        .expect("a verified intermediate may satisfy the pin");
+
+        let direct_chain = [leaf, intermediate.to_vec(), cert_bytes("update-ca.pem")].concat();
+        for unused in [intermediate_pin, pin(&root)] {
+            let error = handshake(
+                &root,
+                &direct_chain,
+                &key,
+                host,
+                Some(policy(&unused, &backup)),
+            )
+            .expect_err("neither an unused certificate nor a root may satisfy the pin");
+            assert!(error.to_string().contains(PIN_MISMATCH.0), "{error}");
+        }
+        handshake(&root, &direct_chain, &key, host, Some(overlap))
+            .expect("a backup leaf pin still matches when the peer sends extra certificates");
+    }
+
+    #[test]
     fn spki_pinning_enforces_chain_hostname_overlap_retirement_and_recovery() {
         let update_ca = cert_bytes("update-ca.der");
         let dns_leaf_pem = cert_bytes("dns-leaf.pem");
@@ -545,35 +595,42 @@ mod tests {
         let pin_next = format_pin(&spki_sha256(&cert_bytes("foreign-leaf.der")).unwrap());
         let pin_wrong_ca = format_pin(&spki_sha256(&cert_bytes("wrong-ca-leaf.der")).unwrap());
 
-        // 1. Normal chain and hostname verification MUST run first:
-        // even if the server's exact SPKI is pinned, wrong CA or wrong hostname fails!
+        // Matching the leaf pin cannot override a wrong issuer or hostname.
         let wrong_ca_policy = SpkiPinPolicy::from_pins(
-            "https://p4-update.example.test",
+            "https://127.0.0.1",
             &format!("{pin_wrong_ca},{pin_backup}"),
         )
         .unwrap();
-        assert!(handshake(
+        let wrong_ca = handshake(
             &update_ca,
             &wrong_ca_leaf_pem,
             &wrong_ca_leaf_key,
-            "p4-update.example.test",
+            "127.0.0.1",
             Some(wrong_ca_policy),
-        )
-        .is_err());
+        );
+        assert!(matches!(
+            wrong_ca,
+            Err(TlsError::InvalidCertificate(CertificateError::UnknownIssuer))
+        ));
 
         let wrong_host_policy = SpkiPinPolicy::from_pins(
             "https://p4-update.example.test",
             &format!("{pin_next},{pin_backup}"),
         )
         .unwrap();
-        assert!(handshake(
+        let wrong_host = handshake(
             &update_ca,
             &foreign_leaf_pem,
             &foreign_leaf_key,
             "p4-update.example.test",
             Some(wrong_host_policy),
-        )
-        .is_err());
+        );
+        assert!(matches!(
+            wrong_host,
+            Err(TlsError::InvalidCertificate(
+                CertificateError::NotValidForNameContext { .. }
+            ))
+        ));
 
         // 2. Active current + backup policy accepts current key.
         let active_policy = SpkiPinPolicy::from_pins(
