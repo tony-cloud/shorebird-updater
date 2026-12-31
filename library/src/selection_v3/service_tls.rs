@@ -441,4 +441,4 @@ pub(crate) fn reject_other_protocol_ca(text: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

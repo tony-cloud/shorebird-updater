@@ -179,11 +179,31 @@ fn frozen_first_party_tls_vectors_match_installed_policy_and_rustls() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+struct CapturedRequest {
+    header: String,
+    body: Vec<u8>,
+}
+
+impl CapturedRequest {
+    fn key_post(&self, route: &str) -> Result<Value> {
+        assert!(self
+            .header
+            .starts_with(&format!("POST /team/api/v1/patches/{route} HTTP/")));
+        assert!(self.header.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("cache-control")
+                    && value.trim().eq_ignore_ascii_case("no-store")
+            })
+        }));
+        Ok(serde_json::from_slice(&self.body)?)
+    }
+}
+
 fn receive_request(
-    listener: TcpListener,
+    listener: &TcpListener,
     server: Arc<ServerConfig>,
     response: Vec<u8>,
-) -> Result<Option<String>> {
+) -> Result<Option<CapturedRequest>> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_secs(4);
     let socket = loop {
@@ -202,16 +222,15 @@ fn receive_request(
     socket.set_write_timeout(Some(Duration::from_secs(4)))?;
     let mut peer = StreamOwned::new(ServerConnection::new(server)?, socket);
     let mut input = Vec::new();
-    let header_end;
     loop {
         let mut byte = [0; 1];
-        if peer.read_exact(&mut byte).is_err() {
+        if let Err(error) = peer.read_exact(&mut byte) {
+            ensure!(input.is_empty(), "Partial HTTP request before {error}");
             return Ok(None);
         }
         input.push(byte[0]);
         ensure!(input.len() <= 8192, "Unexpected test HTTP request");
         if input.ends_with(b"\r\n\r\n") {
-            header_end = input.len();
             break;
         }
     }
@@ -229,8 +248,7 @@ fn receive_request(
     peer.read_exact(&mut body)?;
     peer.write_all(&response)?;
     peer.flush()?;
-    assert!(header_end <= header.len());
-    Ok(Some(header))
+    Ok(Some(CapturedRequest { header, body }))
 }
 
 #[test]
@@ -278,7 +296,7 @@ fn installed_control_uses_only_the_admitted_ca_and_refuses_redirects() -> Result
         };
         let peer = server.clone();
         let thread =
-            std::thread::spawn(move || receive_request(listener, peer, response.into_bytes()));
+            std::thread::spawn(move || receive_request(&listener, peer, response.into_bytes()));
         let result = network::v3_control(&service, V3Control::Authority, &request);
         let request = thread.join().unwrap()?;
         outcomes.push((result.is_ok(), request));
@@ -290,12 +308,179 @@ fn installed_control_uses_only_the_admitted_ca_and_refuses_redirects() -> Result
     }
     mock_instant::global::MockClock::set_system_time(Duration::from_secs(previous));
     assert!(outcomes[0].0);
-    assert_eq!(outcomes[1], (false, None));
+    assert!(!outcomes[1].0 && outcomes[1].1.is_none());
     assert!(!outcomes[2].0);
     for (_, captured) in [&outcomes[0], &outcomes[2]] {
-        let captured = captured.as_ref().unwrap();
+        let captured = &captured.as_ref().unwrap().header;
         assert!(captured.starts_with("POST /team/api/v1/patches/update-authority HTTP/"));
         assert!(!captured.to_ascii_lowercase().contains("authorization:"));
     }
+    Ok(())
+}
+
+fn key_fixture(name: &str) -> Result<Value> {
+    let directory = crate::test_manifest_dir().join("testdata/selection-v3/keys");
+    Ok(serde_json::from_slice(&fs::read(directory.join(name))?)?)
+}
+
+fn key_response() -> Result<Value> {
+    let mut response = key_fixture("key-response-wrong-id.json")?;
+    let issued = key_fixture("native-challenge.json")?;
+    response["requested_key_id"] = issued["requested_key_id"].clone();
+    Ok(response)
+}
+
+fn key_peer(leaf: &str, pinned: &str) -> Result<(TcpListener, Arc<ServerConfig>, ServiceTrust)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let base = format!("https://{}/team", listener.local_addr()?);
+    let certificate = |name: &str| fixture(&json!(format!("certificates/{name}")));
+    let server = test_peer(
+        &certificate(&format!("{leaf}.pem")),
+        &certificate(&format!("{leaf}-key.pem")),
+    )?;
+    let pin = |name: &str| -> Result<String> {
+        let der = certificate(&format!("{name}.der"));
+        Ok(spki_pins::format_pin(&spki_pins::spki_sha256(&der)?))
+    };
+    let policy = format!(
+        "base_url: {base}\nsecurity_development_exceptions: false\n{CA_PREFIX}{}\nupdate_service_spki_pins: {},{}\n",
+        STANDARD.encode(certificate("update-ca.der")),
+        pin(pinned)?,
+        pin("dns-leaf")?,
+    );
+    let service = ServiceTrust::admitted(&policy, &base, false)?;
+    Ok((listener, Arc::new(server), service))
+}
+
+fn json_response(body: &Value, cache_control: &str) -> Vec<u8> {
+    let body = body.to_string();
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: {cache_control}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+#[test]
+#[serial]
+fn live_https_key_controls_require_pins_and_no_store_and_refuse_redirects() -> Result<()> {
+    use network::NetworkError;
+    use std::io::ErrorKind;
+
+    #[derive(Clone, Copy)]
+    enum Case {
+        Trusted,
+        MissingNoStore,
+        Redirect,
+        WrongPin,
+        ForeignIssuer,
+    }
+
+    crate::testing_reset_config();
+    let previous = crate::time::unix_timestamp();
+    mock_instant::global::MockClock::set_system_time(Duration::from_secs(1893456000));
+    let challenge = key_fixture("native-challenge-request.json")?;
+    let issued = key_fixture("native-challenge-response.json")?;
+    let redemption = key_fixture("native-redemption.json")?;
+    let key = key_response()?;
+    for case in [
+        Case::Trusted,
+        Case::MissingNoStore,
+        Case::Redirect,
+        Case::WrongPin,
+        Case::ForeignIssuer,
+    ] {
+        for (operation, route, request, expected) in [
+            (V3Control::Challenge, "key-challenges", &challenge, &issued),
+            (V3Control::RedeemKey, "key-redemptions", &redemption, &key),
+        ] {
+            let (listener, server, service) = match case {
+                Case::WrongPin => key_peer("ip-leaf", "provider-ip-leaf")?,
+                Case::ForeignIssuer => key_peer("provider-ip-leaf", "provider-ip-leaf")?,
+                _ => key_peer("ip-leaf", "ip-leaf")?,
+            };
+            let response = match case {
+                Case::MissingNoStore => json_response(expected, "private, max-age=0"),
+                Case::Redirect => format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {}/private\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    service.origin()
+                )
+                .into_bytes(),
+                _ => json_response(expected, "private, No-Store"),
+            };
+            let (result, captured) = std::thread::scope(|scope| {
+                let peer = scope.spawn(|| receive_request(&listener, server, response));
+                let result = network::v3_control(&service, operation, request);
+                (result, peer.join().unwrap())
+            });
+            let captured = captured?;
+            if matches!(case, Case::WrongPin | Case::ForeignIssuer) {
+                assert!(captured.is_none(), "HTTP data sent before TLS rejection");
+                assert_eq!(
+                    result.unwrap_err().downcast_ref::<NetworkError>(),
+                    Some(&NetworkError::Transport)
+                );
+                continue;
+            }
+            assert_eq!(captured.context("Missing POST")?.key_post(route)?, *request);
+            match case {
+                Case::Trusted => assert_eq!(result?, *expected),
+                Case::MissingNoStore => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Provisioning response requires no-store"
+                ),
+                Case::Redirect => {
+                    assert_eq!(
+                        result.unwrap_err().downcast_ref::<NetworkError>(),
+                        Some(&NetworkError::Server { status: 307 })
+                    );
+                    // The first response closed its connection. A retry would be queued here.
+                    assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+                }
+                Case::WrongPin | Case::ForeignIssuer => unreachable!(),
+            }
+        }
+    }
+    mock_instant::global::MockClock::set_system_time(Duration::from_secs(previous));
+    Ok(())
+}
+
+pub(in crate::selection_v3) fn with_native_key_peer(
+    key: &[u8; 32],
+    provision: impl FnOnce(ServiceTrust) -> Result<()>,
+) -> Result<()> {
+    let (listener, server, service) = key_peer("ip-leaf", "ip-leaf")?;
+    let mut issued = key_fixture("native-challenge-response.json")?;
+    issued["challenge"]["audience"] = json!(service.origin());
+    let mut response = key_response()?;
+    response["key"] = json!(STANDARD.encode(key));
+    let (result, requests) = std::thread::scope(|scope| {
+        let peer = scope.spawn(|| -> Result<_> {
+            let challenge = receive_request(
+                &listener,
+                server.clone(),
+                json_response(&issued, "no-store"),
+            )?
+            .context("Missing challenge POST")?;
+            let redemption =
+                receive_request(&listener, server, json_response(&response, "no-store"))?
+                    .context("Missing redemption POST")?;
+            Ok((challenge, redemption))
+        });
+        (provision(service), peer.join().unwrap())
+    });
+    result?;
+    let (challenge, redemption) = requests?;
+    assert_eq!(
+        challenge.key_post("key-challenges")?,
+        key_fixture("native-challenge-request.json")?
+    );
+    let point = key_fixture("installation-point.json")?;
+    super::super::challenge::verify_proof(
+        &redemption.key_post("key-redemptions")?,
+        &issued["challenge"],
+        &STANDARD.decode(point.as_str().context("Missing installation point")?)?,
+        crate::time::unix_timestamp(),
+    )?;
     Ok(())
 }

@@ -642,6 +642,40 @@ fn refused_selection_preserves_signed_base_without_provider_access() -> Result<(
 
 #[test]
 #[serial]
+fn live_https_provisions_and_caches_native_grant_key() -> Result<()> {
+    let (mut fixture, selected) = Fixture::new(true)?;
+    let expected = fixture.provider.cached.lock().unwrap().take().unwrap();
+    fixture
+        .provider
+        .allow_provisioning
+        .store(true, Ordering::SeqCst);
+
+    // Drop the registered config's Arc before redirecting the fixture to the local TLS peer.
+    crate::testing_reset_config();
+    selection_v3::service_tls::tests::with_native_key_peer(&expected.1, |service| {
+        fixture
+            .config
+            .selection_package
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .context("Expected a unique fixture package")?
+            .service = service;
+        fixture.init()?;
+        let installed = Installed::new(&fixture.config)?;
+        let key = provisioning::grant_key(&installed, &selected, true, true, || Ok(None))?;
+        assert!(key.provisioned);
+        assert_eq!(key.secret.0, expected.1);
+        Ok(())
+    })?;
+    assert_eq!(*fixture.provider.cached.lock().unwrap(), Some(expected));
+    let installed = Installed::new(&fixture.config)?;
+    let cached = provisioning::grant_key(&installed, &selected, true, false, || Ok(None))?;
+    assert!(!cached.provisioned);
+    Ok(())
+}
+
+#[test]
+#[serial]
 fn manual_update_provisions_renewed_grant_for_cached_interpreter_bytes() -> Result<()> {
     let (fixture, selected) = Fixture::new(false)?;
     let path = fixture.install(&selected)?;
